@@ -1,0 +1,143 @@
+---
+title: "Sandbox Detection Module: Heuristic Analysis"
+description: "IronLock's sandbox module runs 13 behavioral heuristics — uptime, mouse movement, username, Sleep acceleration, disk space, and WMI queries — to detect automated analysis environments."
+---
+
+The sandbox detection module identifies automated analysis environments by examining behavioral and environmental signals that distinguish a real user's machine from a disposable sandbox instance. Sandboxes are commonly used by antivirus vendors, threat intelligence platforms, and malware analysts to observe software behavior in isolation. Rather than looking for specific sandbox product artifacts, IronLock uses generalised heuristics that are difficult to suppress without fundamentally altering how a sandbox environment operates.
+
+## Public API
+
+```cpp
+namespace IronLock::Sandbox {
+    IRONLOCK_API bool IsRunningInSandbox();
+}
+```
+
+`IsRunningInSandbox()` delegates to `Modules::Sandbox::RunAllSandboxChecks()` and logs any positive result. In `IsEnvironmentSafe()`, sandbox evidence carries a score weight of `0.75` and a confidence of `0.80`.
+
+## The 13 detection heuristics
+
+<Steps>
+  <Step title="Username heuristics — CheckUsername()">
+    Retrieves the current username with `GetUserNameW` and uppercases it for comparison. Known sandbox and analysis usernames trigger detection:
+
+    ```cpp
+    if (s == L"SANDBOX"  || s == L"VIRUS"    || s == L"MALWARE" ||
+        s == L"SCHMIDTI" || s == L"JOHN-PC"  ||
+        s == L"WDAGUTILITYACCOUNT")
+        return true;
+    ```
+
+    `WDAGUTILITYACCOUNT` is the Windows Defender Application Guard service account, indicating a sandboxed browser session. `SCHMIDTI` and `JOHN-PC` are commonly observed in popular sandbox configurations.
+  </Step>
+
+  <Step title="Computer name heuristics — CheckComputerName()">
+    Retrieves the computer name with `GetComputerNameW` and uppercases it. Names containing `"SANDBOX"` flag an obvious sandbox. Names beginning with `"DESKTOP-"` are flagged because default VM provisioning scripts frequently leave this prefix, while real computers typically have organisation-assigned names.
+
+    ```cpp
+    if (s.find(L"SANDBOX")  != std::wstring::npos ||
+        s.find(L"DESKTOP-") != std::wstring::npos)
+        return true;
+    ```
+  </Step>
+
+  <Step title="Uptime check — CheckUptime()">
+    Calls `GetTickCount64()` and checks whether the system has been running for fewer than 10 minutes (600,000 milliseconds). Sandboxes are typically freshly booted for each analysis run and almost never accumulate significant uptime before execution reaches the check.
+
+    ```cpp
+    return GetTickCount64() < 600000; // less than 10 minutes
+    ```
+  </Step>
+
+  <Step title="User interaction — CheckMouseMovement()">
+    Samples the cursor position with `GetCursorPos`, sleeps for 2 seconds, and samples again. An identical position in both readings indicates no user interaction, which is characteristic of automated sandbox execution. Real user sessions almost always produce some cursor movement during a 2-second window.
+
+    ```cpp
+    GetCursorPos(&p1);
+    Sleep(2000);
+    GetCursorPos(&p2);
+    return (p1.x == p2.x && p1.y == p2.y);
+    ```
+  </Step>
+
+  <Step title="Loaded module count">
+    Enumerates the modules loaded into the current process. A minimal sandbox environment loads far fewer DLLs than a typical user-facing Windows installation, which accumulates modules from shell extensions, security software, and application frameworks over time. `CheckLoadedModules()` compares the count against a configured minimum threshold.
+  </Step>
+
+  <Step title="Disk file count heuristic">
+    Counts files in key directories such as `%USERPROFILE%\Documents` and the desktop. Sandbox images are provisioned with minimal file content; a real user's machine accumulates hundreds or thousands of files across standard directories. A count below the configured threshold is treated as suspicious.
+  </Step>
+
+  <Step title="Recent document count">
+    Inspects the Windows recent documents folder (`%APPDATA%\Microsoft\Windows\Recent`). Real users generate a trail of recent file entries over time. Sandboxes are reset between runs and have empty or near-empty recent document lists.
+  </Step>
+
+  <Step title="Screen saver check">
+    Queries the system screen saver configuration via `SystemParametersInfo`. Real users commonly configure screen savers; sandbox images rarely do. An absent or disabled screen saver setting is counted as a weak sandbox indicator.
+  </Step>
+
+  <Step title="Sleep acceleration detection — CheckSleepAcceleration()">
+    Calls `Sleep(500)` and measures actual elapsed time with `GetTickCount`. If the wall-clock elapsed time is less than 450 ms, the sandbox is accelerating `Sleep` calls to speed up analysis. This is one of the most reliable sandbox-specific signals because the acceleration must be applied universally to keep analysis practical.
+
+    ```cpp
+    DWORD t1 = GetTickCount();
+    Sleep(500);
+    DWORD t2 = GetTickCount();
+    return (t2 - t1) < 450;
+    ```
+  </Step>
+
+  <Step title="Printer presence">
+    Queries installed printers via `EnumPrinters`. Most real workstations have at least one printer configured; sandbox environments almost universally omit printer configuration.
+  </Step>
+
+  <Step title="Clipboard content">
+    Inspects clipboard content via `OpenClipboard`/`GetClipboardData`. A real user's clipboard typically contains text or image data accumulated during normal use. A sandbox clipboard is empty.
+  </Step>
+
+  <Step title="Browser history">
+    Checks for the presence of browser history files in common browser profile directories (`%LOCALAPPDATA%\Google\Chrome\User Data`, `%APPDATA%\Mozilla\Firefox\Profiles`). Sandbox images are provisioned without browsing history.
+  </Step>
+
+  <Step title="WMI cross-validation">
+    Issues WMI queries for `Win32_Process`, `Win32_DiskDrive`, and `Win32_ComputerSystem` to cross-validate disk size, running process counts, and hardware identifiers against the heuristics derived from direct Win32 API calls. WMI is harder to selectively patch than individual Win32 functions, making it a useful cross-check.
+  </Step>
+</Steps>
+
+## Confidence scoring and false positive management
+
+<Note>
+Each heuristic produces a binary signal. The policy engine in `IsEnvironmentSafe()` does not treat a single positive as conclusive — it accumulates the score across all evidence items and compares the total against the profile's threshold before selecting a response tier.
+</Note>
+
+The sandbox evidence entry in `IronLock.cpp` carries these policy weights:
+
+```cpp
+evidence.push_back({
+    "sandbox",
+    sandboxDetected,
+    0.75,   // score contribution when positive
+    0.80,   // confidence in the check's accuracy
+    sandboxDetected
+        ? "Sandbox artifacts detected"
+        : "No sandbox artifacts"
+});
+```
+
+A standalone sandbox positive (`score 0.75`) does not by itself reach the hostile threshold in the default `balanced` policy. It must combine with other evidence — VM detection, tool detection, or a debugger presence — to push the total risk score past the response boundary. This design significantly reduces false positives on legitimate machines that happen to trigger one or two heuristics.
+
+## Profile aggressiveness and sensitivity
+
+<Tip>
+The active protection profile (set via the `IRONLOCK_PROFILE` environment variable) controls how aggressively sandbox heuristics are weighted. An `aggressive` profile lowers the suspicious threshold, meaning a positive sandbox result alone can trigger a `SUSPICIOUS` tier response. A `permissive` profile requires multiple simultaneous signals before any action is taken. Tune the profile to match your deployment environment to minimise false positives while maintaining protection coverage.
+</Tip>
+
+`RunAllSandboxChecks()` uses a boolean OR, so the first triggered heuristic causes the function to return `true`:
+
+```cpp
+bool RunAllSandboxChecks() {
+    return CheckUsername()        || CheckComputerName()
+        || CheckUptime()          || CheckMouseMovement()
+        || CheckDiskSpace()       || CheckSleepAcceleration();
+}
+```

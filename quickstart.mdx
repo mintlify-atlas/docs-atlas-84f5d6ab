@@ -1,81 +1,191 @@
 ---
-title: "Quickstart"
-description: "Start building awesome documentation in minutes"
-icon: 'rocket'
+title: "Get Started with IronLock Protection SDK"
+description: "Build IronLock, link it to your project, initialize the SDK, run an environment check, and load your first protection profile in under ten minutes."
 ---
 
-## Get started in three steps
+This guide walks you through building IronLock from the repository, integrating it into a CMake project, and running a complete environment safety check. By the end you will have a working binary that initializes the SDK, registers a tripwire callback, and responds to detected threats according to the `safe-default` profile.
 
-Get your documentation site running locally and make your first customization.
+<Note>
+IronLock targets Windows only. It requires MSVC and MASM and will not compile with GCC, Clang, or MinGW. All commands below assume a 64-bit Windows 10 or 11 host.
+</Note>
 
-### Step 1: Set up your local environment
+<Steps>
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+<Step title="Prerequisites">
 
-### Step 2: Deploy your changes
+Confirm the following tools are installed before continuing:
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+| Requirement | Minimum version |
+|-------------|-----------------|
+| Windows | 10 or 11 (x64) |
+| Visual Studio | 2019 or later (Desktop development with C++ workload) |
+| CMake | 3.15 or later |
+| MASM (ml64.exe) | Included with Visual Studio MSVC toolset |
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+CMake and the MSVC toolset are both available through the Visual Studio Installer. MASM (`ml64.exe`) is part of the **MSVC v142** (VS 2019) or **MSVC v143** (VS 2022) build tools and requires no separate installation.
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+</Step>
 
-### Step 3: Go live
+<Step title="Clone and build">
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+Clone the repository and generate a Visual Studio solution, then build the Release configuration:
+
+```bash
+git clone https://github.com/Undertaker-afk/CrackProtect.git
+cd CrackProtect
+cmake -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release
+```
+
+For Visual Studio 2019, replace the generator string with `"Visual Studio 16 2019"`.
+
+After the build completes, the static library is written to `build\Release\IronLock.lib`. The tooling executables (`ironlock-cl.exe`, `iltranspiler.exe`, `ilprotect-cli.exe`, `ilgui.exe`) and the demo binary (`IronLockDemo.exe`) are in the same directory.
+
+<Tip>
+Start with the `safe-default.toml` profile during development. It enables only `anti_debug`, `integrity`, `sandbox`, and `analysis_tools` at an aggressiveness of 35, so VM and network checks won't block execution in a developer workstation or CI environment.
+</Tip>
+
+</Step>
+
+<Step title="Link IronLock into your CMake project">
+
+Add IronLock as a subdirectory and link the static library to your target:
+
+```cmake
+cmake_minimum_required(VERSION 3.15)
+project(MyApp LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+
+# Point to the CrackProtect repository root
+add_subdirectory(path/to/CrackProtect)
+
+add_executable(MyApp main.cpp)
+target_link_libraries(MyApp PRIVATE IronLock)
+```
+
+The `add_subdirectory` call brings in IronLock's `include/` path automatically via `include_directories(include)` in the SDK's own `CMakeLists.txt`, so no manual `target_include_directories` call is needed.
+
+</Step>
+
+<Step title="Include the header">
+
+Include the single public header at the top of any translation unit that calls the SDK:
+
+```cpp
+#include "IronLock/ProtectionSDK.h"
+```
+
+All SDK symbols live inside the `IronLock` namespace. No additional headers are required for the core API.
+
+</Step>
+
+<Step title="Initialize the SDK and run your first check">
+
+The following is a complete integration derived from `examples/main.cpp` in the repository:
+
+```cpp
+#include "IronLock/ProtectionSDK.h"
+#include <iostream>
+
+void OnThreatDetected(int reason) {
+    // reason corresponds to ResponseTier:
+    //   1 = MONITOR    — logged, execution continues
+    //   2 = SUSPICIOUS — misdirection response triggered
+    //   3 = HOSTILE    — hard termination via direct syscall
+    std::cout << "[!] IronLock Tripwire Triggered! Reason: " << reason << std::endl;
+}
+
+int main() {
+    // Initialize: resolves syscalls via Hell's Gate/Halo's Gate,
+    // loads IRONLOCK_PROFILE if set, initializes the VM runtime,
+    // configures the policy engine, and patches anti-attach.
+    if (!IronLock::ProtectionInit()) {
+        std::cerr << "[-] Failed to initialize IronLock." << std::endl;
+        return 1;
+    }
+
+    // Register a callback invoked when a threat crosses the response threshold.
+    IronLock::RegisterTripwire(OnThreatDetected);
+
+    // Run all enabled modules, aggregate evidence, evaluate policy.
+    // If the policy engine returns SUSPICIOUS or HOSTILE, the SDK triggers
+    // its configured response automatically before this function returns.
+    bool isSafe = IronLock::IsEnvironmentSafe();
+
+    if (isSafe) {
+        std::cout << "[+] Environment is safe. Proceeding..." << std::endl;
+    } else {
+        std::cout << "[!] Environment is UNSAFE. Protective action triggered." << std::endl;
+        return 1;
+    }
+
+    return 0;
+}
+```
+
+You can also call individual module functions directly for granular results:
+
+```cpp
+std::cout << "Debugger Present: "
+          << (IronLock::AntiDebug::IsDebuggerPresent() ? "YES" : "NO") << "\n";
+std::cout << "Kernel Debugger:  "
+          << (IronLock::AntiDebug::CheckKernelDebugger() ? "YES" : "NO") << "\n";
+std::cout << "In VM:            "
+          << (IronLock::AntiVM::IsRunningInVM() ? "YES" : "NO") << "\n";
+std::cout << "In Sandbox:       "
+          << (IronLock::Sandbox::IsRunningInSandbox() ? "YES" : "NO") << "\n";
+std::cout << "Network Safe:     "
+          << (IronLock::Network::IsNetworkSafe() ? "YES" : "NO") << "\n";
+std::cout << "Self Integrity:   "
+          << (IronLock::Integrity::CheckSelfIntegrity() ? "YES" : "NO") << "\n";
+```
+
+</Step>
+
+<Step title="Set the IRONLOCK_PROFILE environment variable">
+
+`ProtectionInit()` reads the `IRONLOCK_PROFILE` environment variable to locate a profile file. If the variable is not set, the SDK falls back to `Core::ProfileConfig::SafeDefaults()`, which mirrors `profiles/safe-default.toml`.
+
+Set the variable before launching your application:
+
+<CodeGroup>
+
+```bat Command Prompt
+set IRONLOCK_PROFILE=C:\path\to\profiles\safe-default.toml
+MyApp.exe
+```
+
+```powershell PowerShell
+$env:IRONLOCK_PROFILE = "C:\path\to\profiles\safe-default.toml"
+.\MyApp.exe
+```
+
+</CodeGroup>
+
+The loader accepts TOML (`.toml`), YAML (`.yaml`), and JSON (`.json`) formats. Three profiles ship with the repository:
+
+| File | Mode | Aggressiveness | Enabled modules |
+|------|------|----------------|-----------------|
+| `safe-default.toml` | `default` | 35 | anti_debug, integrity, sandbox, analysis_tools |
+| `release-hardened.yaml` | `hardened` | 60 | All six modules |
+| `qa-deterministic.json` | `deterministic` | 20 | anti_debug, integrity, sandbox |
+
+<Tip>
+Use `qa-deterministic.json` in automated test pipelines. Its `deterministic` mode disables randomized check ordering and deferred/accelerated response logic, producing reproducible results across runs.
+</Tip>
+
+</Step>
+
+</Steps>
 
 ## Next steps
 
-Now that you have your docs running, explore these key features:
-
 <CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
+  <Card title="Installation" icon="wrench" href="/installation">
+    Full CMake build reference, MASM requirements, and instructions for consuming IronLock as a subdirectory in an existing project.
+  </Card>
+  <Card title="Introduction" icon="book" href="/introduction">
+    Architecture deep-dive: Hell's Gate/Halo's Gate syscall resolution, the policy engine evidence model, and the tiered response system.
+  </Card>
 </CardGroup>
-
-<Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
-</Note>

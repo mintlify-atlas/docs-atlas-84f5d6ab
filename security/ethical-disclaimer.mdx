@@ -1,0 +1,84 @@
+---
+title: "Ethical Use Policy for IronLock Protection SDK"
+description: "IronLock's permitted use cases, prohibited applications, developer legal responsibilities, and AGPL-3.0 license obligations for distribution and network use."
+---
+
+IronLock is a software protection SDK built for developers who need to defend their intellectual property against unauthorized reverse engineering, cracking, and piracy. The techniques it implements — direct syscall resolution, string obfuscation, anti-VM detection, and PE header manipulation — are powerful, and their application carries legal and ethical responsibilities that every integrator must understand before shipping protected software.
+
+## Intended use cases
+
+The SDK is designed for the following legitimate purposes:
+
+<CardGroup cols={3}>
+  <Card title="Intellectual property protection" icon="shield">
+    Preventing unauthorized inspection or extraction of proprietary algorithms, trade secrets, and business logic embedded in compiled software.
+  </Card>
+  <Card title="License enforcement" icon="lock">
+    Hardening licensed applications against cracking and unauthorized redistribution, ensuring that only licensed users can run the software.
+  </Card>
+  <Card title="Anti-piracy hardening" icon="ban">
+    Raising the practical cost of bypassing copy protection to a level that deters casual and semi-professional cracking attempts.
+  </Card>
+</CardGroup>
+
+## Prohibited uses
+
+<Warning>
+  IronLock **must not** be used to protect malware, ransomware, spyware, stalkerware, or any software whose primary purpose is to cause harm, exfiltrate data without consent, extort users, or violate the privacy or security of systems the developer does not own and is not authorized to access. Using IronLock to harden malicious software is a violation of this policy and, in virtually every jurisdiction, a serious criminal offense under computer fraud and cybercrime statutes.
+</Warning>
+
+The following uses are explicitly prohibited:
+
+- Protecting any software that installs or executes without the informed consent of the device owner
+- Protecting ransomware payloads, cryptolockers, or any software that encrypts or destroys user data for coercion
+- Protecting remote access tools (RATs), keyloggers, or credential-harvesting software deployed without authorization
+- Protecting software designed to exploit vulnerabilities in third-party systems
+- Using IronLock as an evasion layer for software submitted to antivirus, EDR, or sandbox analysis services in order to avoid detection of malicious behavior
+
+## Developer responsibility
+
+The developer integrating IronLock into a product is **solely responsible** for ensuring that their use of the SDK complies with all applicable local and international laws. This includes, but is not limited to:
+
+- Export control regulations (e.g., EAR/ITAR in the United States) that may restrict the distribution of cryptographic or obfuscation software to certain countries or end users
+- Consumer protection laws that may require disclosure of software protection mechanisms to end users
+- Industry-specific regulations (e.g., medical device software regulations, financial software compliance) that impose additional requirements on software integrity and auditability
+
+The IronLock SDK authors and contributors make no representations about the legality of any particular use of the SDK in any jurisdiction. Integrators bear full responsibility for their compliance posture.
+
+## AGPL-3.0 license
+
+The IronLock Protection SDK source code is licensed under the **GNU Affero General Public License, Version 3 (AGPL-3.0)**. The AGPL-3.0 is a copyleft license with stronger network-use provisions than the standard GPL. The following obligations apply to all users and distributors.
+
+<AccordionGroup>
+  <Accordion title="Distributing software that incorporates IronLock">
+    If you distribute a compiled application that statically or dynamically links IronLock, or that incorporates any portion of the SDK source code, you must make the complete corresponding source code of your application available to recipients under the AGPL-3.0. This means your own application code becomes subject to the AGPL-3.0 copyleft obligation unless you obtain a separate commercial license.
+
+    "Distributing" includes providing the binary to end users, publishing it for download, and shipping it on physical media.
+  </Accordion>
+
+  <Accordion title="Network use triggers copyleft (AGPL section 13)">
+    Unlike the GPL, the AGPL-3.0 extends the copyleft obligation to **network interaction**. If you operate a modified version of IronLock-protected software on a server or network service and users interact with it remotely — even without receiving a copy of the binary — you must provide those users with access to the corresponding source code. This is the core distinction between the AGPL-3.0 and GPLv3.
+  </Accordion>
+
+  <Accordion title="Commercial license option">
+    If your project cannot comply with AGPL-3.0 source disclosure requirements — for example, because your application contains proprietary code you do not wish to release — you must obtain a commercial license from the IronLock SDK authors before distributing or deploying the software. Using the SDK under AGPL-3.0 while keeping your application source proprietary is a license violation.
+  </Accordion>
+
+  <Accordion title="Modifications to the SDK itself">
+    If you modify the IronLock SDK source code and distribute the modified version, you must release the modified SDK source under AGPL-3.0. You must also mark the modified files with prominent notices stating that you changed them and the date of the change, as required by AGPL-3.0 section 5.
+  </Accordion>
+</AccordionGroup>
+
+<Note>
+  The full license text, including the precise terms and conditions for copying, distribution, and modification, is available in the `LICENSE` file at the root of the repository. The summary above is provided for orientation; the `LICENSE` file is the authoritative legal instrument.
+</Note>
+
+## Summary of obligations
+
+| Scenario | AGPL-3.0 obligation |
+|----------|---------------------|
+| Internal use only, not distributed | No source disclosure required |
+| Binary distributed to end users | Provide full corresponding source under AGPL-3.0 |
+| Modified SDK distributed | Provide modified SDK source under AGPL-3.0 |
+| Network service using IronLock-protected code | Provide source to all users interacting with the service |
+| Proprietary application that cannot disclose source | Obtain a commercial license before distributing |

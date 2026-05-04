@@ -1,0 +1,254 @@
+---
+title: "Response System: Tiered Reactions to Detected Threats"
+description: "IronLock's response system executes tiered reactions to confirmed threats: silent corruption, misdirection, delayed crash, or hard termination, with configurable deferral."
+---
+
+The response system is the final stage of IronLock's protection pipeline. Once `PolicyEngine::Evaluate()` returns a tier of `SUSPICIOUS` or `HOSTILE`, `IsEnvironmentSafe()` calls `Response::SelectForThreat()` to choose a concrete reaction, then `Response::Trigger()` to execute it. The system is designed to make detection non-obvious: responses can be immediate, delayed by a fixed time, deferred until a usage milestone, or triggered when a specific API path is called, making the causal link between detection and reaction difficult to identify.
+
+## ThreatLevel
+
+The `ThreatLevel` enum (`src/core/Response.h`) defines four levels of escalating severity. Each level maps to a specific response action.
+
+<AccordionGroup>
+  <Accordion title="SILENT (1) — SilentCorruption()">
+    ```cpp
+    // src/core/Response.h
+    SILENT = 1,
+    ```
+
+    Calls `SilentCorruption()`, which flips a single bit in a global decoy value using the current RDTSC timestamp:
+
+    ```cpp
+    // src/core/Response.cpp
+    void Response::SilentCorruption() {
+        g_DecoyGlobalState ^= (1ULL << (__rdtsc() % 64));
+    }
+    ```
+
+    The corrupted state is a hidden flag that propagates into subsequent computations over time, acting as a logic bomb. No exception is raised and no visible symptom appears immediately, making this the hardest level to correlate with a detection event.
+  </Accordion>
+  <Accordion title="MISDIRECT (2) — Misdirect()">
+    ```cpp
+    // src/core/Response.h
+    MISDIRECT = 2,
+    ```
+
+    Sets a global atomic flag that causes the SDK to return fake valid results:
+
+    ```cpp
+    // src/core/Response.cpp
+    void Response::Misdirect() {
+        g_MisdirectMode.store(true);
+    }
+    ```
+
+    Once misdirection is active, calls to `NotifyApiPath()` on paths like `"license/verify"` or `"session/refresh"` silently invoke `SilentCorruption()` as well. Check whether misdirection is active with `IsMisdirected()`.
+  </Accordion>
+  <Accordion title="DELAYED_CRASH (3) — DelayedCrash()">
+    ```cpp
+    // src/core/Response.h
+    DELAYED_CRASH = 3,
+    ```
+
+    Spawns a detached thread that sleeps for five minutes before raising a structured exception:
+
+    ```cpp
+    // src/core/Response.cpp
+    void Response::DelayedCrash() {
+        std::thread([]() {
+            std::this_thread::sleep_for(std::chrono::minutes(5));
+            RaiseException(0xDEADC0DE, 0, 0, NULL);
+        }).detach();
+    }
+    ```
+
+    The five-minute delay is intentional: it breaks the temporal correlation between the moment of detection and the crash, making it harder for an analyst to identify which check triggered the response.
+  </Accordion>
+  <Accordion title="HARD_TERMINATE (4) — HardTerminate()">
+    ```cpp
+    // src/core/Response.h
+    HARD_TERMINATE = 4,
+    ```
+
+    Terminates the process immediately via a direct syscall to `NtTerminateProcess`, bypassing the Win32 API layer to prevent userland hooks from intercepting the call:
+
+    ```cpp
+    // src/core/Response.cpp
+    void Response::HardTerminate() {
+        Syscalls::DoSyscall(Hashing::HashString("NtTerminateProcess"),
+                            (HANDLE)-1, (NTSTATUS)0xC0000420);
+    }
+    ```
+
+    This is the highest-severity response and is mapped to integrity violations and kernel debugger detections.
+  </Accordion>
+</AccordionGroup>
+
+## Trigger conditions
+
+Rather than always executing a response immediately, the system can defer execution until a condition is met. The trigger type is encoded in a `TriggerCondition` struct:
+
+```cpp
+// src/core/Response.h
+enum class ResponseTriggerType {
+    IMMEDIATE      = 0,  // execute the response action now
+    TIME_DELAY     = 1,  // execute after delayMs milliseconds on a background thread
+    USAGE_MILESTONE = 2, // execute when g_UsageCounter reaches usageMilestone
+    API_PATH       = 3,  // arm for activation on NotifyApiPath() call
+};
+
+struct TriggerCondition {
+    ResponseTriggerType type{ResponseTriggerType::IMMEDIATE};
+    uint32_t delayMs{0};          // used by TIME_DELAY
+    uint32_t usageMilestone{0};   // used by USAGE_MILESTONE
+    std::string apiPath;          // used by API_PATH
+};
+```
+
+`SelectForThreat()` assigns trigger types by threat level:
+
+| ThreatLevel | Default trigger type | Parameters |
+|---|---|---|
+| `SILENT` | `USAGE_MILESTONE` | Current usage counter + 5–9 |
+| `MISDIRECT` | `API_PATH` | `"license/verify"` or `"session/refresh"` (variant-selected) |
+| `DELAYED_CRASH` | `TIME_DELAY` | 30,000–80,000 ms (30–80 s) |
+| `HARD_TERMINATE` | `IMMEDIATE` | — |
+
+## ResponseDecision
+
+`SelectForThreat()` returns a `ResponseDecision` that bundles the chosen level and trigger into a single value passed to `Trigger()`:
+
+```cpp
+// src/core/Response.h
+struct ResponseDecision {
+    ThreatLevel level{ThreatLevel::SILENT};
+    TriggerCondition trigger{};
+    bool deferred{false};  // true when on cooldown — SILENT with IMMEDIATE trigger is returned
+};
+```
+
+## Deferred responses and cooldown
+
+`SelectForThreat()` tracks per-threat-key state in `g_ThreatState`. When a key is on cooldown (because it was recently triggered), the method returns a `ResponseDecision` with `deferred = true` and `ThreatLevel::SILENT` on an `IMMEDIATE` trigger:
+
+```cpp
+// src/core/Response.cpp
+if (state.cooldown > 0) {
+    --state.cooldown;
+    return ResponseDecision{ThreatLevel::SILENT,
+                            TriggerCondition{ResponseTriggerType::IMMEDIATE},
+                            true};
+}
+```
+
+After each non-deferred decision, the cooldown is set to a value between 2 and 4:
+
+```cpp
+state.cooldown = 2 + (variant % 3);
+```
+
+Additionally, when `HARD_TERMINATE` is requested on a key that has already been hit more than once, the system may downgrade the response to `DELAYED_CRASH` with a 45-second delay:
+
+```cpp
+// src/core/Response.cpp
+if (state.hits > 1 && suggestedLevel == ThreatLevel::HARD_TERMINATE && (variant % 3 != 0)) {
+    selected = ThreatLevel::DELAYED_CRASH;
+    trigger.type = ResponseTriggerType::TIME_DELAY;
+    trigger.delayMs = 45000;
+}
+```
+
+## Usage and API path signaling
+
+Two methods let the application layer feed runtime state into the response system.
+
+### Response::TickUsage()
+
+Call `TickUsage()` each time a significant unit of work completes (e.g., per request, per frame, per processed item). It increments the internal usage counter that `USAGE_MILESTONE` triggers compare against.
+
+```cpp
+// src/core/Response.h
+static void TickUsage(uint32_t amount = 1);
+```
+
+`IsEnvironmentSafe()` calls `TickUsage()` automatically on each invocation. You can call it additionally from your own code to accelerate milestone triggers in high-throughput paths.
+
+### Response::NotifyApiPath()
+
+Call `NotifyApiPath()` when entering a named API path. If misdirection mode is active and the path matches `"license/verify"` or `"session/refresh"`, `SilentCorruption()` is invoked:
+
+```cpp
+// src/core/Response.cpp
+void Response::NotifyApiPath(const std::string& apiPath) {
+    if (g_MisdirectMode.load() &&
+        (apiPath == "license/verify" || apiPath == "session/refresh")) {
+        SilentCorruption();
+    }
+}
+```
+
+### Response::IsMisdirected()
+
+Returns `true` if `Misdirect()` has been called and misdirection mode is active. Use this to branch on whether the SDK is currently returning fake results:
+
+```cpp
+if (IronLock::Core::Response::IsMisdirected()) {
+    // SDK is in misdirection mode; results are intentionally falsified
+}
+```
+
+## Deterministic mode
+
+In deterministic mode, the RDTSC-based entropy used for variant selection is replaced by a fixed seed, making all trigger parameters and response selections reproducible across runs.
+
+Enable it by calling `ConfigureDeterministicMode(true)`:
+
+```cpp
+// src/core/Response.cpp
+void Response::ConfigureDeterministicMode(bool deterministic) {
+    g_DeterministicMode.store(deterministic);
+}
+```
+
+When a profile with `mode: deterministic` is loaded, `ProtectionInit()` calls this automatically:
+
+```cpp
+// src/IronLock.cpp
+Core::Response::ConfigureDeterministicMode(
+    profile.mode == Core::ProfileMode::DETERMINISTIC);
+```
+
+<Tip>
+  In deterministic mode, `NextVariant()` always returns the seed value rather than `__rdtsc()`. This means `USAGE_MILESTONE` offsets and `TIME_DELAY` values are fixed, so test assertions about when a response fires will hold consistently across machines and CI runs. Use `qa-deterministic.json` to activate this automatically.
+</Tip>
+
+## RegisterTripwire callback
+
+Register a callback to be notified when a response is triggered. The callback receives the `ResponseTier` as an integer (2 = `SUSPICIOUS`, 3 = `HOSTILE`).
+
+```cpp
+#include "IronLock/ProtectionSDK.h"
+#include <cstdio>
+
+int main() {
+    IronLock::ProtectionInit();
+
+    IronLock::RegisterTripwire([](int tier) {
+        // Called synchronously after Response::Trigger() is invoked.
+        // For TIME_DELAY and USAGE_MILESTONE triggers, this fires at the
+        // moment Trigger() is called, before the delayed action executes.
+        std::fprintf(stderr, "[tripwire] tier=%d\n", tier);
+    });
+
+    while (IronLock::IsEnvironmentSafe()) {
+        IronLock::Core::Response::TickUsage();
+        // application work
+    }
+}
+```
+
+The callback is stored as a plain function pointer (`g_Callback` in `IronLock.cpp:22`) and is invoked only when the tier is `SUSPICIOUS` or `HOSTILE`. It is called after `Response::Trigger()` returns, so for `IMMEDIATE` responses the action has already been dispatched when the callback fires.
+
+<Warning>
+  Do not call `ProtectionInit()`, `RegisterTripwire()`, or any other IronLock initialization function from inside the tripwire callback. The callback executes on the same thread as `IsEnvironmentSafe()` while SDK internal state may be in a partially updated condition.
+</Warning>

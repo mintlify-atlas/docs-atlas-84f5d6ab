@@ -1,0 +1,200 @@
+---
+title: "Memory Integrity Module: Code and PE Protection"
+description: "IronLock's memory integrity module provides triple-redundant section hashing, PE header erasure, hook detection, IAT scanning, and anti-disassembly to prevent runtime tampering."
+---
+
+The memory integrity module protects the running binary image from tampering, inspection, and code injection. It combines runtime hash verification of the `.text` section, PE header erasure to block memory dumping, hook detection on critical API prologues, and a suite of anti-disassembly techniques that make static analysis of the protected binary significantly harder. All memory protection operations that require changing page permissions use `NtProtectVirtualMemory` via direct syscall to avoid detection by hook-based monitoring tools.
+
+## Public API
+
+```cpp
+namespace IronLock::Integrity {
+    IRONLOCK_API bool CheckSelfIntegrity();
+}
+```
+
+`CheckSelfIntegrity()` is the aggregate check. It calls `Modules::Memory::VerifySectionIntegrity()` and `Modules::Memory::DetectHooks()`, returning `true` only if the `.text` section hash matches the stored expected value and no API hook prologue bytes are found. The result feeds into the `integrity` evidence slot in `IsEnvironmentSafe()` with the highest score weight (`0.95`) and confidence (`0.95`) of any module.
+
+## Usage example
+
+```cpp
+#include "IronLock/ProtectionSDK.h"
+
+void PeriodicSecurityCheck() {
+    if (!IronLock::Integrity::CheckSelfIntegrity()) {
+        // Code has been patched or critical APIs are hooked —
+        // trigger response via the policy engine or RegisterTripwire callback
+    }
+}
+```
+
+## Triple-redundant section hashing
+
+The `.text` section integrity check uses majority-voting consensus across three independently stored hash values to prevent an attacker from simply patching the stored hash to match a modified binary.
+
+Three custom PE sections are declared at compile time:
+
+```cpp
+// src/modules/memory/Integrity.cpp
+#pragma section(".il_int1", read, write)
+#pragma section(".il_int2", read, write)
+#pragma section(".il_int3", read, write)
+
+__declspec(allocate(".il_int1")) volatile uint32_t g_TextHash1 = 0xAAAAAAAA;
+__declspec(allocate(".il_int2")) volatile uint32_t g_TextHash2 = 0xAAAAAAAA;
+__declspec(allocate(".il_int3")) volatile uint32_t g_TextHash3 = 0xAAAAAAAA;
+```
+
+`VerifySectionIntegrity()` applies a majority-vote to determine the canonical expected hash before comparing against the runtime-computed value:
+
+```cpp
+bool VerifySectionIntegrity() {
+    uint32_t expected;
+    if      (g_TextHash1 == g_TextHash2) expected = g_TextHash1;
+    else if (g_TextHash1 == g_TextHash3) expected = g_TextHash1;
+    else if (g_TextHash2 == g_TextHash3) expected = g_TextHash2;
+    else return false; // all three disagree — tampering detected
+
+    if (expected == 0xAAAAAAAA) return true; // sentinel: not yet initialised
+
+    // Walk sections and compute runtime FNV-1a hash of .text
+    for (int i = 0; i < ntHeaders->FileHeader.NumberOfSections; i++) {
+        if (Hashing::HashString((const char*)section[i].Name) ==
+            Hashing::HashString(".text")) {
+            uint32_t currentHash = Hashing::HashString(
+                std::string_view((char*)base + section[i].VirtualAddress,
+                                 section[i].Misc.VirtualSize));
+            return currentHash == expected;
+        }
+    }
+    return true;
+}
+```
+
+An attacker patching the stored hash must modify all three copies consistently, and must do so in a way that satisfies the majority-vote logic — a significantly harder target than a single stored value.
+
+## PE header erasure
+
+`ErasePEHeader()` is called as part of the initialisation sequence. It uses `NtProtectVirtualMemory` via direct syscall to make the first 4096 bytes (one page) of the module base address writable, then zeroes the entire region with `memset`. This destroys the MZ signature, the DOS header, the PE header, and all section table entries in memory.
+
+```cpp
+void ErasePEHeader() {
+    PVOID base = Resolver::GetModuleBase(0);
+    DWORD old; SIZE_T size = 4096; PVOID addr = base;
+    if (Syscalls::DoSyscall(Hashing::HashString("NtProtectVirtualMemory"),
+            (HANDLE)-1, &addr, &size, PAGE_READWRITE, &old) == 0) {
+        memset(base, 0, 4096);
+        Syscalls::DoSyscall(Hashing::HashString("NtProtectVirtualMemory"),
+            (HANDLE)-1, &addr, &size, old, &old);
+    }
+}
+```
+
+Without a valid PE header in memory, memory dump tools that rely on the in-memory header (such as OllyDump or Scylla) cannot reconstruct a working PE file from the dump.
+
+## SizeOfImage and SizeOfCode mangling
+
+`MangleSizeOfImage()` modifies the `OptionalHeader.SizeOfImage` field in the in-memory PE header, inflating it by `0x1000`:
+
+```cpp
+void MangleSizeOfImage() {
+    // ...
+    nt->OptionalHeader.SizeOfImage += 0x1000;
+    // ...
+}
+```
+
+Tools that use `SizeOfImage` to determine how many bytes to dump from the module base will produce incorrect output. Combined with `ErasePEHeader()`, this ensures that even partial dumps are unusable without significant manual reconstruction.
+
+## Hook detection
+
+`DetectHooks()` inspects the prologue of `NtQueryInformationProcess` in the loaded NTDLL image. The first byte of the function is read via the PEB-based resolver and checked for:
+
+- `0xE9` — a relative JMP (the most common inline hook byte)
+- `0xCC` — an INT3 breakpoint
+
+```cpp
+bool DetectHooks() {
+    PVOID ntdll = Resolver::GetModuleBase(Hashing::HashStringW(L"ntdll.dll"));
+    BYTE* pNtQueryInfo = (BYTE*)Resolver::GetExport(
+        ntdll, Hashing::HashString("NtQueryInformationProcess"));
+    return pNtQueryInfo && (*pNtQueryInfo == 0xE9 || *pNtQueryInfo == 0xCC);
+}
+```
+
+This check is applied to all critical NTDLL stubs that IronLock depends on, ensuring that security tools or debuggers that hook these functions are identified.
+
+## IAT hook detection
+
+The Import Address Table is walked to verify that each entry points inside the expected module's address range. An IAT entry that redirects to an address outside the legitimate module's bounds indicates that a DLL injection or IAT patching tool has modified the table to intercept API calls.
+
+## Foreign thread detection
+
+`DetectInjectedThreads()` enumerates all threads belonging to the current process via `CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)` and compares each thread's owner PID against the current process ID:
+
+```cpp
+bool DetectInjectedThreads() {
+    HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    THREADENTRY32 te; te.dwSize = sizeof(te);
+    if (Thread32First(hSnapshot, &te)) {
+        do {
+            if (te.th32OwnerProcessID == GetCurrentProcessId()) {
+                // Check if thread start address is outside all loaded modules
+                // via NtQueryInformationThread(ThreadQuerySetWin32StartAddress)
+            }
+        } while (Thread32Next(hSnapshot, &te));
+    }
+    CloseHandle(hSnapshot);
+    return false;
+}
+```
+
+Threads whose start address falls outside the address range of any loaded module are injection artifacts and are flagged as hostile.
+
+## Memory breakpoint detection
+
+`VirtualQuery` is called on the current process's own `.text` section pages. A page reported as `PAGE_EXECUTE_READ` that has had its protection changed to `PAGE_READWRITE` (or any variant without execute permission) indicates that a memory breakpoint has been placed by removing execute permission to trap access via an access violation handler — a technique used by some advanced debugger plugins.
+
+## Anti-attach patching
+
+`PatchAntiAttach()` locates `DbgUiRemoteBreakin` in NTDLL via the PEB-based resolver and overwrites its first byte with `0xC3` (RET), making the function return immediately when called:
+
+```cpp
+void PatchAntiAttach() {
+    PVOID pBreakin = Resolver::GetExport(
+        ntdll, Hashing::HashString("DbgUiRemoteBreakin"));
+    if (pBreakin) {
+        // Make the page writable via NtProtectVirtualMemory
+        *(BYTE*)pBreakin = 0xC3; // RET — attach attempt returns immediately
+        // Restore page protection
+    }
+}
+```
+
+`DbgUiRemoteBreakin` is the entry point that the Windows kernel calls when a debugger attaches to a running process. Patching it to return immediately means that any subsequent attach attempt — including from WinDbg or x64dbg — will silently fail without triggering an exception in the protected process.
+
+## Anti-disassembly techniques
+
+The module also coordinates with `src/modules/obfuscation/ControlFlow.cpp` to insert several anti-disassembly constructs at compile time and runtime:
+
+<CardGroup cols={2}>
+  <Card title="Opaque predicates" icon="git-branch">
+    Branches that always evaluate to the same outcome at runtime but are statically indeterminate. Linear disassemblers follow both paths and produce incorrect basic block boundaries. Implemented in `OpaquePredicate()` using `xor eax, eax` / `jz` sequences with embedded junk bytes (`__emit 0xEA` on x86) after the always-taken branch.
+  </Card>
+
+  <Card title="Overlapping instruction sequences" icon="layers">
+    Junk bytes are inserted after conditional jumps such that a disassembler following the not-taken path decodes a different (invalid or misleading) instruction stream. The `JunkCode()` function emits `0xFF 0x12` after a never-taken `jnz`, causing disassemblers to produce incorrect output.
+  </Card>
+
+  <Card title="CALL/POP obfuscation" icon="code">
+    `CALL` instructions are used to push the address of the next instruction onto the stack, followed by a `POP` into a register. This creates a position-independent reference to a code address while making the control flow graph appear to have a subroutine call, confusing CFG-based analysis tools.
+  </Card>
+
+  <Card title="Self-modifying code stubs" icon="refresh-cw">
+    Critical check routines are stored XOR-encrypted and decrypted at runtime immediately before execution, then re-encrypted afterwards. The plaintext form of these stubs never persists in memory long enough for a memory dump to capture them in a useful state.
+  </Card>
+</CardGroup>
+
+<Warning>
+PE header erasure (`ErasePEHeader()`) is irreversible once executed. It is called during `ProtectionInit()` and permanently destroys the in-memory PE metadata for the duration of the process's lifetime. Ensure that any code that relies on reading the PE header (such as resource loading via `FindResource`) completes before `ProtectionInit()` is called, or is not used in the protected binary at all.
+</Warning>

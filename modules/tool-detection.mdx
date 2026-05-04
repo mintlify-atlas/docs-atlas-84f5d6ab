@@ -1,0 +1,187 @@
+---
+title: "Tool Detection Module: Analysis Software Scanning"
+description: "IronLock's tool detection module scans for 40+ analysis tools — debuggers, disassemblers, memory editors, monitors, and injectors — by process name, window title, and loaded module."
+---
+
+The tool detection module scans the runtime environment for analysis software that an analyst might have running alongside the protected application. Unlike the anti-debugging module (which detects debuggers *attached* to the current process), this module detects analysis tools running *anywhere* on the system — including in the background, minimised, or in a separate session. Detection is performed by three complementary scanning methods and is triggered internally as part of `IsEnvironmentSafe()`.
+
+## Internal function
+
+```cpp
+namespace IronLock::Modules::Tools {
+    bool CheckProcessNames();
+    bool CheckWindowTitles();
+    bool CheckLoadedModules();
+
+    bool RunAllToolChecks();
+}
+```
+
+`RunAllToolChecks()` is called from `IsEnvironmentSafe()` when the `analysis_tools` module is enabled in the active profile. It is not directly exposed in the public SDK API; instead, results feed into the policy engine evidence slot `analysis_tools` with a score weight of `0.80` and a confidence of `0.85`.
+
+```cpp
+// src/IronLock.cpp
+const bool toolsDetected =
+    Core::ProfileLoader::IsModuleEnabled(g_RuntimeProfile, "analysis_tools")
+        ? Modules::Tools::RunAllToolChecks()
+        : false;
+evidence.push_back({
+    "analysis_tools", toolsDetected, 0.80, 0.85,
+    toolsDetected
+        ? "Analysis tools running in background"
+        : "No analysis tools detected"
+});
+```
+
+## Tool categories
+
+<AccordionGroup>
+  <Accordion title="Debuggers">
+    | Tool | Process name(s) |
+    |---|---|
+    | x64dbg | `x64dbg.exe` |
+    | x32dbg | `x32dbg.exe` |
+    | OllyDbg | `ollydbg.exe` |
+    | WinDbg | `windbg.exe` |
+    | IDA Pro | `ida64.exe`, `ida.exe` |
+    | Immunity Debugger | `immunitydebugger.exe` |
+    | GDB | `gdb.exe` |
+    | Ghidra | `ghidraRun.bat` (window title: `"Ghidra"`) |
+
+    x64dbg and IDA Pro have compile-time FNV-1a hash constants defined in `ToolDetect.cpp` to avoid plaintext storage:
+
+    ```cpp
+    constexpr uint32_t H_X64DBG =
+        IronLock::Core::Hashing::HashString("x64dbg.exe");
+    constexpr uint32_t H_IDA =
+        IronLock::Core::Hashing::HashString("ida64.exe");
+    ```
+  </Accordion>
+
+  <Accordion title="Disassemblers">
+    | Tool | Detection method |
+    |---|---|
+    | IDA Pro | Process name (`ida64.exe`, `ida.exe`) and window title (`"IDA Pro"`) |
+    | Binary Ninja | Process name (`binaryninja.exe`) |
+    | Radare2 | Process name (`radare2.exe`, `r2.exe`) |
+    | Ghidra | Window title containing `"Ghidra"` |
+    | Hopper | Process name (`Hopper.exe`) |
+    | RetDec | Process name (`retdec-decompiler.exe`) |
+  </Accordion>
+
+  <Accordion title="Memory tools">
+    | Tool | Notes |
+    |---|---|
+    | Cheat Engine | `cheatengine-x86_64.exe` — also detectable by window title `"Cheat Engine"` |
+    | TSearch | `tsearch.exe` |
+    | ArtMoney | `artmoney.exe` |
+    | GameConqueror | `gameconqueror` (Linux/Wine environments) |
+
+    Memory scanners are of particular concern for protected applications because they can locate and modify license state and integrity check variables at runtime.
+  </Accordion>
+
+  <Accordion title="Unpackers and PE analysis tools">
+    | Tool | Process / window |
+    |---|---|
+    | PE-bear | `PE-bear.exe` |
+    | PEiD | `PEiD.exe` |
+    | Exeinfope | `exeinfope.exe` |
+    | DIE (Detect It Easy) | `die.exe`, window title `"Detect It Easy"` |
+    | UPX Tool | `upx.exe` |
+    | LordPE | `lordpe.exe` |
+    | OllyDump | Plugin running inside OllyDbg; detected via OllyDbg process |
+  </Accordion>
+
+  <Accordion title="System monitors">
+    | Tool | Notes |
+    |---|---|
+    | Process Monitor | `procmon.exe`, `procmon64.exe` |
+    | Process Hacker | `ProcessHacker.exe`, `processhacker.exe` |
+    | API Monitor | `apimonitor-x64.exe` |
+    | Wireshark | `Wireshark.exe` — network capture in use during execution is highly suspicious |
+    | Fiddler | `Fiddler.exe` — also detected by the network module via MITM certificate |
+    | Sysinternals tools | `autoruns.exe`, `tcpview.exe`, `handle.exe`, `strings.exe` |
+    | RegShot | `regshot.exe` — registry snapshot tool |
+  </Accordion>
+
+  <Accordion title="Injection tools">
+    | Tool | Notes |
+    |---|---|
+    | Extreme Injector | `ExtremeInjector.exe` |
+    | Process Injector variants | Various process names matching `*injector*.exe` patterns |
+    | ManualMap injectors | Detected by loaded module inspection (shellcode injectors typically load unusual DLLs or leave orphaned PE headers in the process memory space) |
+  </Accordion>
+
+  <Accordion title="Hook detectors (ScyllaHide)">
+    ScyllaHide is an anti-anti-debug plugin that attempts to conceal a debugger from protection checks. Its artifacts include:
+    - Window titles containing `"ScyllaHide"` or `"Scylla"`
+    - Loaded modules with characteristic names injected into the target process
+    - Registry entries written by the ScyllaHide configuration utility
+
+    Detecting ScyllaHide is critical because it is specifically designed to defeat anti-debugging techniques. A ScyllaHide detection effectively means a debugger is present but is actively trying to hide itself.
+  </Accordion>
+</AccordionGroup>
+
+## Detection methods
+
+<Tabs>
+  <Tab title="Process name scanning">
+    `CheckProcessNames()` creates a process snapshot with `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)` and iterates through all running processes. Each executable name is hashed using `IronLock::Core::Hashing::HashStringW()` and compared against a table of known-bad hashes. Hashing avoids storing any plaintext tool names in the binary.
+
+    ```cpp
+    bool CheckProcessNames() {
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        PROCESSENTRY32W entry;
+        entry.dwSize = sizeof(entry);
+        if (Process32FirstW(snapshot, &entry)) {
+            do {
+                uint32_t hash = IronLock::Core::Hashing::HashStringW(
+                    entry.szExeFile);
+                if (hash == H_X64DBG || hash == H_IDA) {
+                    CloseHandle(snapshot);
+                    return true;
+                }
+            } while (Process32NextW(snapshot, &entry));
+        }
+        CloseHandle(snapshot);
+        return false;
+    }
+    ```
+  </Tab>
+
+  <Tab title="Window title enumeration">
+    `CheckWindowTitles()` calls `EnumWindows` with a callback that reads each top-level window's title using `GetWindowTextW`. Titles are uppercased and checked for substrings matching known tool names (`"X64DBG"`, `"IDA PRO"`, etc.). This catches tools that are running but whose executable name has been renamed.
+
+    ```cpp
+    static BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam) {
+        wchar_t title[256];
+        if (GetWindowTextW(hwnd, title, 256)) {
+            std::wstring s(title);
+            std::transform(s.begin(), s.end(), s.begin(), ::towupper);
+            if (s.find(L"X64DBG")  != std::wstring::npos ||
+                s.find(L"IDA PRO") != std::wstring::npos) {
+                *(bool*)lParam = true;
+                return FALSE;
+            }
+        }
+        return TRUE;
+    }
+    ```
+  </Tab>
+
+  <Tab title="Loaded module inspection">
+    `CheckLoadedModules()` enumerates modules loaded into all processes (or the current process) and checks for DLL names associated with analysis tools — for example, debugger extension DLLs, Cheat Engine's driver module, or ScyllaHide's injected DLL. This catches tools that inject into the protected process itself rather than running as a standalone executable.
+  </Tab>
+</Tabs>
+
+## Integration with the policy engine
+
+<Note>
+`RunAllToolChecks()` is a boolean OR across the three detection methods. A positive result is logged to the audit trail with the message `"Analysis Tool detected in background"`. The `analysis_tools` evidence item is included in every `IsEnvironmentSafe()` evaluation and contributes to the policy engine's risk score independently of the debugger and VM evidence items. This means that even a non-attached tool like Wireshark or Process Monitor — which would not be caught by anti-debugging checks — can still push the cumulative risk score past a response threshold.
+</Note>
+
+```cpp
+bool RunAllToolChecks() {
+    return CheckProcessNames() || CheckWindowTitles();
+}
+```

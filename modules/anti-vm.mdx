@@ -1,0 +1,215 @@
+---
+title: "Anti-VM Module: Hypervisor and Emulator Detection"
+description: "IronLock's VM detection module identifies VMware, VirtualBox, Hyper-V, QEMU, Xen, Wine, and Parallels using CPUID, I/O ports, registry keys, and driver enumeration."
+---
+
+The anti-VM module identifies whether IronLock-protected software is executing inside a hypervisor, emulator, or compatibility layer. Virtual machine environments are a primary tool for malware analysts and reverse engineers, and detecting them early allows the policy engine to respond before any meaningful analysis can take place. The module combines low-level CPU instruction checks, operating system artifact inspection, and network adapter enumeration to build a multi-layered fingerprint that is far more resilient than any single technique.
+
+## Public API
+
+```cpp
+namespace IronLock::AntiVM {
+    IRONLOCK_API bool IsRunningInVM();
+}
+```
+
+`IsRunningInVM()` delegates to `Modules::AntiVM::RunAllVMChecks()`, which is a boolean OR across all sub-checks. The result is logged to the audit trail and fed into the policy engine as the `anti_vm` evidence slot with a score weight of `0.65` and a confidence of `0.75`. Because virtual machines are legitimate development environments, the weight is intentionally lower than for debugger detection, and the response depends on the profile's aggressiveness setting.
+
+## Why multiple vectors matter
+
+<Info>
+No single VM detection check is reliable on its own. Guest additions can be removed, registry keys can be deleted, and CPUID results can be filtered by the hypervisor. The module's strength comes from combining a dozen or more independent checks: an analyst would need to suppress all of them simultaneously to avoid detection.
+</Info>
+
+## Generic VM detection
+
+These checks are platform-independent and fire against any hypervisor.
+
+<CardGroup cols={2}>
+  <Card title="CPUID hypervisor bit" icon="microchip">
+    Executes `CPUID` with leaf `1`. If ECX bit 31 is set, the CPU is advertising that it is running under a hypervisor. This is the most reliable single indicator and is checked in `CheckHypervisorBit()`.
+
+    ```cpp
+    int cpuInfo[4];
+    __cpuid(cpuInfo, 1);
+    return (cpuInfo[2] & (1 << 31)) != 0;
+    ```
+  </Card>
+
+  <Card title="CPUID vendor string" icon="terminal">
+    Queries CPUID leaf `0x40000000` to retrieve the hypervisor's self-reported vendor string. `CheckCPUID()` matches against `"VMwareVMware"`, `"VBoxVBoxVBox"`, `"KVMKVMKVM"`, `"Microsoft Hv"`, and `"XenVMMXenVMM"`.
+
+    ```cpp
+    __cpuid(cpuInfo, 0x40000000);
+    // vendor assembled from cpuInfo[1..3]
+    return (s == "VMwareVMware" || s == "VBoxVBoxVBox" ||
+            s == "KVMKVMKVM"   || s == "Microsoft Hv" ||
+            s == "XenVMMXenVMM");
+    ```
+  </Card>
+
+  <Card title="SMBIOS / DMI inspection" icon="server">
+    `CheckSMBIOS()` opens `HKLM\HARDWARE\Description\System\BIOS` and reads `SystemManufacturer`. Strings containing `"VMware"` or `"VirtualBox"` confirm a virtual hardware platform. Raw SMBIOS data can also be queried via WMI (`Win32_BIOS`, `Win32_ComputerSystem`).
+  </Card>
+
+  <Card title="Registry key scanning" icon="database">
+    `CheckRegistryKeys()` attempts to open three known artifact keys:
+    - `HARDWARE\Description\System\SystemBios\VideoBiosVersion`
+    - `SOFTWARE\VMware, Inc.\VMware Tools`
+    - `SOFTWARE\Oracle\VirtualBox Guest Additions`
+
+    Any successful `RegOpenKeyExW` returns a positive result.
+  </Card>
+
+  <Card title="Driver / module list" icon="layers">
+    `CheckDrivers()` calls `GetFileAttributesW` on known VM driver paths:
+    - `C:\Windows\System32\drivers\VBoxGuest.sys`
+    - `C:\Windows\System32\drivers\vmmouse.sys`
+    - `C:\Windows\System32\drivers\vboxguest.sys`
+
+    File presence at these paths confirms guest driver installation.
+  </Card>
+
+  <Card title="MAC address OUI" icon="network">
+    The network stack is enumerated to check adapter MAC address prefixes. Known VM vendor OUIs include VMware (`00:0C:29`, `00:50:56`) and VirtualBox (`08:00:27`). A TAP or VPN adapter description string also triggers the VPN detection path.
+  </Card>
+
+  <Card title="Power state enumeration" icon="zap">
+    Most hypervisors do not implement ACPI sleep states S1–S4. Querying power capabilities reveals an absence of standard power management, a reliable indicator that the hardware is virtualised.
+  </Card>
+
+  <Card title="Disk geometry heuristic" icon="hard-drive">
+    VM disk sizes are often round numbers (e.g., exactly 60 GB or 100 GB). `CheckDiskSpace()` checks whether the total disk capacity falls below 60 GB, which is characteristic of sandbox provisioning (`total.QuadPart < 60ULL * 1024 * 1024 * 1024`).
+  </Card>
+
+  <Card title="Screen resolution heuristic" icon="monitor">
+    VMs commonly use default low-resolution display configurations (e.g., 800×600 or 1024×768) because guest additions may not be installed. Resolutions below common physical display thresholds are flagged.
+  </Card>
+
+  <Card title="VM process scanning" icon="cpu">
+    Known VM guest service process names such as `vmtoolsd.exe` and `vboxservice.exe` are scanned via `CreateToolhelp32Snapshot`. Process names are compared using hashed values to avoid plaintext strings in the binary.
+  </Card>
+</CardGroup>
+
+## VirtualBox detection
+
+<AccordionGroup>
+  <Accordion title="Guest additions registry">
+    `HKLM\SOFTWARE\Oracle\VirtualBox Guest Additions` is present on any system where VirtualBox Guest Additions have been installed. This is checked as part of `CheckRegistryKeys()`.
+  </Accordion>
+
+  <Accordion title="VBoxGuest, VBoxMouse, VBoxSF drivers">
+    `CheckDrivers()` and `CheckVBoxArtifacts()` check for `VBoxGuest.sys`, `vboxguest.sys` (case-insensitive filesystem), and `VBoxMouse.sys`:
+
+    ```cpp
+    return GetFileAttributesW(
+        L"C:\\Windows\\System32\\drivers\\VBoxMouse.sys"
+    ) != INVALID_FILE_ATTRIBUTES;
+    ```
+  </Accordion>
+
+  <Accordion title="SMBIOS OEM fields">
+    VirtualBox sets `VBoxRev` and `VBoxVer` in SMBIOS OEM string fields. These are visible through the `SystemManufacturer` registry path and through raw SMBIOS queries.
+  </Accordion>
+
+  <Accordion title="VirtualBox CPUID leaves">
+    VirtualBox responds to CPUID leaf `0x40000000` with `"VBoxVBoxVBox"` and exposes additional hypervisor-specific leaves. These are matched in `CheckCPUID()`.
+  </Accordion>
+
+  <Accordion title="Trap Flag EIP discrepancy bug">
+    Older VirtualBox versions have a bug where the EIP value reported after a Trap Flag single-step exception is off by one instruction. Setting the Trap Flag and examining the exception record's EIP reveals this discrepancy, distinguishing old VirtualBox from bare metal.
+  </Accordion>
+</AccordionGroup>
+
+## VMware detection
+
+<AccordionGroup>
+  <Accordion title="Backdoor I/O port (0x5658)">
+    VMware exposes a backdoor I/O port at `0x5658` with the magic value `'VMXh'` (`0x564D5868`). `CheckVMwareBackdoor()` wraps `CheckVMwareBackdoorInternal()` (an ASM routine that issues the IN instruction) in a `__try`/`__except` block, since the I/O access raises a privileged instruction exception on bare metal.
+
+    ```cpp
+    bool CheckVMwareBackdoor() {
+        __try {
+            return CheckVMwareBackdoorInternal();
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false; // exception = bare metal
+        }
+    }
+    ```
+  </Accordion>
+
+  <Accordion title="CPUID signature">
+    VMware reports `"VMwareVMware"` from CPUID leaf `0x40000000`, matched in `CheckCPUID()`.
+  </Accordion>
+
+  <Accordion title="Process names">
+    `vmtoolsd.exe` and `vmwaretray.exe` are scanned via the process snapshot. Their names are hashed at compile time to avoid plaintext exposure.
+  </Accordion>
+
+  <Accordion title="Registry keys">
+    `HKLM\SOFTWARE\VMware, Inc.\VMware Tools` is present when VMware Tools are installed and is checked in `CheckRegistryKeys()`.
+  </Accordion>
+
+  <Accordion title="MAC OUI (00:0C:29, 00:50:56)">
+    VMware assigns network adapters MAC prefixes `00:0C:29` (dynamically allocated) and `00:50:56` (statically allocated). These are matched during network adapter enumeration.
+  </Accordion>
+</AccordionGroup>
+
+## Hyper-V detection
+
+<Tabs>
+  <Tab title="CPUID signature">
+    Hyper-V reports `"Microsoft Hv"` from CPUID leaf `0x40000000`. This is matched in `CheckCPUID()` alongside the other vendor strings.
+  </Tab>
+  <Tab title="CPUID bit check">
+    `CheckHyperV()` performs an additional CPUID leaf `1` check, examining ECX bit 31 in conjunction with EDEX bit 30, as a secondary Hyper-V indicator:
+
+    ```cpp
+    __cpuid(cpuInfo, 1);
+    return (cpuInfo[2] & (1 << 31)) && (cpuInfo[3] & (1 << 30));
+    ```
+  </Tab>
+  <Tab title="MSR reads and vmbus driver">
+    Hyper-V exposes specific Model Specific Registers readable from ring 3 under certain configurations. The presence of the `vmbus` driver in the device manager or driver list is an additional artifact that indicates Hyper-V virtualisation.
+  </Tab>
+</Tabs>
+
+## QEMU / KVM detection
+
+QEMU with KVM reports `"KVMKVMKVM"` from CPUID leaf `0x40000000`. This string is checked in `CheckCPUID()`. QEMU also exposes virtual hardware artifacts in the device list (e.g., QEMU PCI adapters, virtio devices) and may have process or file names on the host that leak into the guest environment through shared filesystem mounts.
+
+## Xen detection
+
+Xen returns `"XenVMMXenVMM"` from CPUID leaf `0x40000000`, which is matched in `CheckCPUID()`. Additional Xen artifacts include Xen-specific registry keys and driver files (`xen*.sys`) in the System32 drivers directory.
+
+## Wine detection
+
+<CardGroup cols={2}>
+  <Card title="wine_get_version() export" icon="code">
+    Wine exports `wine_get_version` from its NTDLL replacement. IronLock uses the PEB-based resolver (`Resolver::GetExport`) to look for this symbol in the loaded NTDLL module. Its presence conclusively identifies a Wine environment.
+  </Card>
+  <Card title="Registry key" icon="database">
+    Wine populates `HKCU\Software\Wine` during initialisation. A successful `RegOpenKeyExW` on this path confirms a Wine session.
+  </Card>
+</CardGroup>
+
+## Parallels detection
+
+Parallels Desktop exposes its own CPUID signature and installs guest tools that create driver files and registry entries. The CPUID vendor string and artifact checks in `CheckCPUID()`, `CheckDrivers()`, and `CheckRegistryKeys()` cover Parallels alongside the other hypervisors.
+
+## Multi-layered detection strategy
+
+<Warning>
+Relying on any single check is insufficient. Registry keys can be deleted, driver files can be hidden by a rootkit, and CPUID results can be filtered at the hypervisor level. IronLock's approach — combining CPU instructions, OS artifacts, network adapter properties, and timing characteristics — ensures that suppressing all vectors simultaneously requires deep hypervisor modification, which is impractical in most analysis workflows.
+</Warning>
+
+`RunAllVMChecks()` aggregates results using a boolean OR:
+
+```cpp
+bool RunAllVMChecks() {
+    return CheckHypervisorBit() || CheckCPUID()  || CheckDrivers()
+        || CheckRegistryKeys()  || CheckSMBIOS() || CheckVMwareBackdoor();
+}
+```
+
+In `IsEnvironmentSafe()`, a positive VM result contributes to the policy engine's risk score. Combined with sandbox indicators or tool detections from the same run, the cumulative score can escalate the response tier from `SUSPICIOUS` to `HOSTILE`.

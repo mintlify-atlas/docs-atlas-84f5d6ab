@@ -1,0 +1,117 @@
+{
+  "projectType": "sdk-library",
+  "projectName": "IronLock Protection SDK",
+  "projectDescription": "A comprehensive, production-grade anti-crack and anti-debugging protection library for Windows x86/x64 applications, featuring direct syscalls, VM/sandbox detection, code virtualization, and memory integrity.",
+  "theme": "aspen",
+  "primaryColor": "#C0392B",
+  "lightColor": "#E74C3C",
+  "darkColor": "#922B21",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "installation"
+            ]
+          },
+          {
+            "group": "Protection Modules",
+            "pages": [
+              "modules/anti-debug",
+              "modules/anti-vm",
+              "modules/sandbox-detection",
+              "modules/tool-detection",
+              "modules/memory-integrity",
+              "modules/network-protection",
+              "modules/code-virtualization"
+            ]
+          },
+          {
+            "group": "Configuration",
+            "pages": [
+              "configuration/profiles",
+              "configuration/policy-engine",
+              "configuration/response-system"
+            ]
+          },
+          {
+            "group": "Tooling",
+            "pages": [
+              "tooling/cli",
+              "tooling/compiler-engine",
+              "tooling/transpiler",
+              "tooling/gui"
+            ]
+          },
+          {
+            "group": "Testing & Security",
+            "pages": [
+              "testing/overview",
+              "security/bypass-analysis",
+              "security/ethical-disclaimer"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Core API",
+            "pages": [
+              "api/overview",
+              "api/initialization",
+              "api/environment-check"
+            ]
+          },
+          {
+            "group": "Module APIs",
+            "pages": [
+              "api/anti-debug",
+              "api/anti-vm",
+              "api/sandbox",
+              "api/network",
+              "api/integrity"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Direct syscalls via Hell's Gate / Halo's Gate to bypass user-mode API hooks",
+    "Manual PEB walking for stealth API resolution without GetProcAddress",
+    "23+ user-mode and 6 kernel-mode anti-debugging checks",
+    "Comprehensive VM detection covering VMware, VirtualBox, Hyper-V, QEMU, Xen, Wine, and Parallels",
+    "Sandbox heuristic detection (uptime, disk size, user activity, Sleep acceleration)",
+    "Analysis tool scanning for 40+ known debuggers, disassemblers, and monitors",
+    "Triple-redundant section hashing with majority-voting integrity consensus",
+    "PE header erasure and anti-dumping at runtime",
+    "Stack-based custom bytecode VM with polymorphic opcode mapping",
+    "20+ honeypot bait functions to trap and mislead analysts",
+    "XOR/AES-256 compile-time string encryption",
+    "Network protection: VPN detection, MITM certificate scanning, proxy interception detection",
+    "Tiered response system: silent corruption, misdirection, delayed crash, hard terminate",
+    "Profile-driven configuration (TOML, YAML, JSON) with policy engine"
+  ],
+  "publicApiSurface": [
+    "IronLock::ProtectionInit()",
+    "IronLock::IsEnvironmentSafe()",
+    "IronLock::RegisterTripwire(TripwireCallback callback)",
+    "IronLock::AntiDebug::IsDebuggerPresent()",
+    "IronLock::AntiDebug::CheckKernelDebugger()",
+    "IronLock::AntiVM::IsRunningInVM()",
+    "IronLock::Sandbox::IsRunningInSandbox()",
+    "IronLock::Network::IsNetworkSafe()",
+    "IronLock::Network::IsVpnActive()",
+    "IronLock::Integrity::CheckSelfIntegrity()",
+    "ilprotect CLI: ilprotect <target.exe> [--profile <config>] [--report <report.json>]",
+    "ironlock-cl: MSVC cl.exe wrapper for automated protection",
+    "iltranspiler: source-to-bytecode virtualization tool"
+  ]
+}

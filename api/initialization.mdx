@@ -1,0 +1,171 @@
+---
+title: "ProtectionInit and RegisterTripwire API Reference"
+description: "API reference for ProtectionInit() and RegisterTripwire(): syscall resolution, profile loading, VM runtime setup, anti-attach patching, and callback registration."
+---
+
+Two functions control the IronLock SDK lifecycle. `ProtectionInit()` must be the first IronLock call in any application — it resolves syscall stubs, loads a runtime profile, and configures all internal subsystems. `RegisterTripwire()` optionally installs a callback that fires when `IsEnvironmentSafe()` determines the environment is hostile.
+
+---
+
+## `IronLock::ProtectionInit`
+
+```cpp
+IRONLOCK_API bool ProtectionInit()
+```
+
+Initializes the IronLock SDK. This function must be called exactly once before any other IronLock API is used. It performs the following operations in order:
+
+1. **Syscall resolution** — calls `Core::Syscalls::Initialize()`, which implements Hell's Gate and Halo's Gate to resolve NT syscall numbers directly from the in-memory `ntdll.dll` image, bypassing any user-mode hooks on the import table.
+2. **Profile loading** — reads the `IRONLOCK_PROFILE` environment variable. If the variable is set, calls `Core::ProfileLoader::LoadFromPath()` to parse the file at that path (TOML, YAML, or JSON format). If the file cannot be read or parsed, the SDK falls back to `Core::ProfileConfig::SafeDefaults()` and logs the failure. If the variable is not set, safe defaults are used without attempting a file load.
+3. **VM runtime initialization** — calls `Modules::VM::VirtualMachine::InitializeRuntime()` with a decode table initialized to the identity mapping and a key salt derived from `profile.fixedSeeds`.
+4. **Policy engine configuration** — calls `Core::PolicyEngine::Initialize()` with the `responsePolicy` string from the loaded profile (default: `"balanced"`).
+5. **Deterministic mode** — calls `Core::Response::ConfigureDeterministicMode()` based on whether `profile.mode` equals `Core::ProfileMode::DETERMINISTIC`.
+6. **Anti-attach patch** — calls `Modules::Memory::PatchAntiAttach()`, which patches `DbgUiRemoteBreakin` to prevent a debugger from attaching to the process after startup.
+
+If `Core::Syscalls::Initialize()` returns `false`, the function returns `false` immediately and skips all remaining steps. All other steps proceed regardless of their individual success; the VM runtime result is AND-ed into the return value.
+
+### Parameters
+
+This function takes no parameters.
+
+### Return value
+
+<ResponseField name="return" type="bool" required>
+  `true` if syscall initialization succeeded and the VM runtime initialized successfully. `false` if `Core::Syscalls::Initialize()` returned `false`, indicating that syscall number resolution failed and the SDK is not operational.
+</ResponseField>
+
+### Environment variables
+
+<ParamField query="IRONLOCK_PROFILE" type="string">
+  Optional path to a profile configuration file in TOML, YAML, or JSON format. When set, the SDK loads module enable/disable flags, aggressiveness level, response policy name, virtualization scope, execution mode, and fixed VM seed values from this file. When absent or when the file fails to load, `Core::ProfileConfig::SafeDefaults()` is used, which enables `anti_debug`, `integrity`, and `sandbox` modules with an aggressiveness level of 35 and the `"balanced"` response policy.
+</ParamField>
+
+### Default profile values
+
+When no profile is loaded, `Core::ProfileConfig::SafeDefaults()` produces the following configuration:
+
+| Field | Default value |
+|-------|---------------|
+| `enabledModules` | `["anti_debug", "integrity", "sandbox"]` |
+| `aggressiveness` | `35` |
+| `responsePolicy` | `"balanced"` |
+| `virtualizationScope` | `"sensitive"` |
+| `mode` | `ProfileMode::DEFAULT` |
+
+<Warning>
+Calling any IronLock function before `ProtectionInit()` returns `true` produces undefined behavior. Always check the return value and abort initialization if it returns `false`.
+</Warning>
+
+### Example: basic initialization
+
+```cpp
+#include "IronLock/ProtectionSDK.h"
+
+int main() {
+    if (!IronLock::ProtectionInit()) {
+        // Syscall resolution failed — the SDK cannot operate.
+        return 1;
+    }
+
+    if (!IronLock::IsEnvironmentSafe()) {
+        // IronLock has already triggered a response; exit gracefully.
+        return 1;
+    }
+
+    // Application logic here.
+    return 0;
+}
+```
+
+### Example: initialization with a profile
+
+```cpp
+#include "IronLock/ProtectionSDK.h"
+#include <cstdlib>
+
+int main() {
+    // Set the profile path before init, or configure it in the environment
+    // before launching the process.
+    _putenv_s("IRONLOCK_PROFILE", "C:\\App\\ironlock_hardened.toml");
+
+    if (!IronLock::ProtectionInit()) {
+        return 1;
+    }
+
+    // The SDK now uses the modules, aggressiveness, and policy from the file.
+    if (!IronLock::IsEnvironmentSafe()) {
+        return 1;
+    }
+
+    return 0;
+}
+```
+
+---
+
+## `IronLock::RegisterTripwire`
+
+```cpp
+IRONLOCK_API void RegisterTripwire(TripwireCallback callback)
+```
+
+Registers a global callback function that is invoked when `IsEnvironmentSafe()` determines a threat and dispatches a response. The callback receives the integer value of the `Core::ResponseTier` that triggered the response.
+
+The callback is stored in a module-level static pointer (`g_Callback`) and is called synchronously inside `IsEnvironmentSafe()` after `Core::Response::Trigger()` completes. If you need to perform async work (such as sending a telemetry event), start a thread from within the callback rather than blocking.
+
+Calling `RegisterTripwire(nullptr)` clears any previously registered callback.
+
+### Parameters
+
+<ParamField path="callback" type="TripwireCallback" required>
+  A function pointer with the signature `void (*)(int reason)`. The `reason` argument is the `static_cast<int>` of the `Core::ResponseTier` value that caused the response: `2` for `SUSPICIOUS`, `3` for `HOSTILE`. Pass `nullptr` to deregister the current callback.
+</ParamField>
+
+### Return value
+
+This function returns `void`.
+
+### `reason` values
+
+| `reason` | `ResponseTier` | When it fires |
+|----------|----------------|---------------|
+| `2` | `SUSPICIOUS` | Policy engine determined the environment is suspicious; a misdirection or silent corruption response was triggered. |
+| `3` | `HOSTILE` | Policy engine determined the environment is hostile; hard termination or delayed crash was triggered. |
+
+<Note>
+The callback is not invoked for `ResponseTier::NONE` (0) or `ResponseTier::MONITOR` (1). Those tiers cause `IsEnvironmentSafe()` to return `true` without triggering any response or calling the callback.
+</Note>
+
+### Example: lambda callback
+
+```cpp
+#include "IronLock/ProtectionSDK.h"
+#include <cstdio>
+
+int main() {
+    if (!IronLock::ProtectionInit()) {
+        return 1;
+    }
+
+    IronLock::RegisterTripwire([](int reason) {
+        // reason: 2 = SUSPICIOUS, 3 = HOSTILE
+        if (reason == 3) {
+            // Log the termination attempt before IronLock shuts down the process.
+            std::fprintf(stderr, "[IronLock] Hostile environment detected (tier %d).\n", reason);
+        }
+    });
+
+    if (!IronLock::IsEnvironmentSafe()) {
+        return 1;
+    }
+
+    return 0;
+}
+```
+
+### Example: clearing a registered callback
+
+```cpp
+// Remove the previously registered callback.
+IronLock::RegisterTripwire(nullptr);
+```

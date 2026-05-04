@@ -1,0 +1,145 @@
+---
+title: "IronLock Compiler Engine: Automated MSVC Protection Wrapper"
+description: "ironlock-cl wraps MSVC cl.exe to compile, integrity-patch, and emit a build manifest in one step, automating post-link binary hardening for every build."
+---
+
+`ironlock-cl` is a drop-in wrapper around MSVC's `cl.exe` that automates the full IronLock post-link protection pipeline. You call it exactly as you would call `cl.exe` — passing the same source files, flags, and output options — and it transparently forwards those arguments to the real compiler, then applies integrity patching and manifest generation to the linked binary before returning control to your build system. The tool is built from `compiler/main.cpp` and links against `IronLock.lib`.
+
+## Build target
+
+```cmake
+add_executable(ironlock-cl compiler/main.cpp)
+target_link_libraries(ironlock-cl PRIVATE IronLock)
+```
+
+Build it alongside the SDK library:
+
+```bash
+cmake --build build --config Release --target ironlock-cl
+```
+
+## How it works
+
+`ironlock-cl` performs three sequential operations after a successful `cl.exe` invocation.
+
+<Steps>
+  <Step title="Forward arguments to cl.exe">
+    All arguments except `/ILMANIFEST:` are appended verbatim to a `cl.exe` command string. The following IronLock-specific flags are always appended automatically, so you do not need to add them manually:
+
+    ```text
+    /nologo /O2 /MT /I../include /link /LIBPATH:../build
+    IronLock.lib Advapi32.lib User32.lib Iphlpapi.lib Shell32.lib Crypt32.lib
+    ```
+
+    The output executable name is derived from the `/Fe<name>` flag you pass. If no `/Fe` flag is present, the output defaults to `a.exe`.
+  </Step>
+  <Step title="Load or synthesise the build manifest">
+    After a successful compile, `ironlock-cl` attempts to load a manifest template from the path supplied via `/ILMANIFEST:<path>`, defaulting to `ironlock.manifest` in the working directory. The manifest file uses a simple `key=value` format and supports the following keys:
+
+    | Key | Description |
+    |-----|-------------|
+    | `version` | Manifest schema version (integer) |
+    | `integrity.placeholder` | 32-bit hex sentinel value embedded in the binary at build time (default `0xAAAAAAAA`) |
+    | `region.<name>=<rva>,<size>` | Named PE regions to track for integrity checks |
+    | `runtime.<key>=<value>` | Arbitrary key-value pairs forwarded to the runtime config |
+
+    If no manifest file is found, `ironlock-cl` synthesises a minimal manifest with `vm_mode=default` and `integrity_enforced=true`.
+  </Step>
+  <Step title="Apply integrity patches and emit the post-link manifest">
+    `ironlock-cl` opens the linked binary, locates the `.text` section, and computes an FNV-1a hash over its virtual bytes:
+
+    ```cpp
+    uint32_t hash = 0x811C9DC5;
+    for (DWORD j = 0; j < section.Misc.VirtualSize; ++j) {
+        hash ^= fileBuffer[section.PointerToRawData + j];
+        hash *= 0x01000193;
+    }
+    ```
+
+    It then scans the entire binary for every occurrence of the `integrity.placeholder` sentinel value and overwrites each location with the computed hash. This is the same value that `IronLock::Integrity::CheckSelfIntegrity()` validates at runtime.
+
+    Relocation patches from the manifest are also applied at this stage. Each patch record encodes a callsite RVA and a VM stub RVA; `ironlock-cl` computes the correct x86/x64 near-call displacement (`vmStubRva - (callsiteRva + 4)`) and writes it into the binary at the callsite offset.
+
+    Finally, a post-link manifest is written to `<output>.ironlock.manifest` recording the resolved integrity hash, all region descriptors, all applied patches, and the runtime configuration key-value pairs.
+  </Step>
+</Steps>
+
+## Command-line flags
+
+<AccordionGroup>
+  <Accordion title="/Fe<name>">
+    Sets the output executable name, identical to the standard MSVC flag. `ironlock-cl` reads this value to know which binary to open for post-link patching.
+  </Accordion>
+  <Accordion title="/ILMANIFEST:<path>">
+    Path to an IronLock manifest template. This flag is consumed by `ironlock-cl` and is not forwarded to `cl.exe`. If the file does not exist or cannot be parsed, `ironlock-cl` falls back to a built-in default manifest.
+  </Accordion>
+</AccordionGroup>
+
+## Example usage
+
+<Tabs>
+  <Tab title="Direct invocation">
+    ```bash
+    ironlock-cl main.cpp utils.cpp /FemyApp.exe /ILMANIFEST:ironlock.manifest
+    ```
+  </Tab>
+  <Tab title="MSBuild integration">
+    Replace the `ClCompile` tool path in your `.vcxproj` or a custom MSBuild targets file:
+
+    ```xml
+    <CLToolExe>ironlock-cl.exe</CLToolExe>
+    ```
+
+    All existing compiler flags in your project are forwarded unchanged; `ironlock-cl` handles the post-link steps transparently.
+  </Tab>
+  <Tab title="CMake custom command">
+    ```cmake
+    add_custom_command(TARGET MyApp POST_BUILD
+      COMMAND ironlock-cl
+              $<TARGET_FILE:MyApp>
+              /ILMANIFEST:${CMAKE_SOURCE_DIR}/ironlock.manifest
+      COMMENT "Applying IronLock post-link patches"
+    )
+    ```
+  </Tab>
+</Tabs>
+
+Expected console output on a successful run:
+
+```text
+[*] IronLock Compiler: Executing MSVC...
+[+] IronLock: Build completed, patched, and manifest emitted.
+```
+
+## Post-link manifest format
+
+After a successful build, `ironlock-cl` writes `<output>.ironlock.manifest` next to the binary:
+
+```ini
+version=1
+integrity.placeholder=0xAAAAAAAA
+integrity.hash=0x3f7a91c2
+region.text=0x1000,0x8400
+patch.SecureCheck=0x2a10,0x6f00
+runtime.vm_mode=default
+runtime.integrity_enforced=true
+```
+
+<Note>
+  The `integrity.hash` field in the post-link manifest is the actual FNV-1a hash computed over the `.text` section of the linked binary. The SDK reads this value at runtime and compares it against a live computation to detect in-memory patching or code injection.
+</Note>
+
+## When to use the compiler engine vs the CLI
+
+<CardGroup cols={2}>
+  <Card title="Use ironlock-cl" icon="gear">
+    When you want protection applied automatically on every build without a separate post-build step. Best for teams using MSBuild, CMake, or other build systems where you can redirect the compiler executable.
+  </Card>
+  <Card title="Use ilprotect-cli" icon="terminal">
+    When you want to protect a pre-built binary without recompiling, or when your build system does not support redirecting the compiler executable. Also useful for one-off protection of third-party binaries.
+  </Card>
+</CardGroup>
+
+<Warning>
+  `ironlock-cl` must be able to locate `cl.exe` on the system `PATH`. Run it from a Visual Studio Developer Command Prompt or an environment where the MSVC toolchain is already available. Calls made outside a properly initialised MSVC environment will fail when `cl.exe` cannot be found.
+</Warning>

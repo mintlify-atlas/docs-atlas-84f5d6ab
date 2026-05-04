@@ -1,0 +1,178 @@
+---
+title: "Network Protection Module: Interception and VPN Detection"
+description: "IronLock's network module detects HTTP interceptors, MITM certificates, VPN adapters, packet capture drivers, and proxy configuration to identify traffic analysis environments."
+---
+
+The network protection module identifies whether the process is operating in a compromised network environment. Traffic interception tools such as Fiddler and Burp Suite allow analysts to observe and modify HTTPS communications in real time, which is a primary method for inspecting software licensing, telemetry, and update mechanisms. VPN connections can obscure geographic enforcement and bypass IP-based access controls. The module exposes two public API calls and runs six distinct detection routines internally.
+
+## Public API
+
+```cpp
+namespace IronLock::Network {
+    IRONLOCK_API bool IsNetworkSafe();
+    IRONLOCK_API bool IsVpnActive();
+}
+```
+
+<Note>
+`IsNetworkSafe()` returns `true` when the network environment is **safe** — that is, when no interception or VPN is detected. Internally it calls `Modules::Network::RunAllNetworkChecks()` and negates the result: `return !unsafe`. A return value of `false` means a threat was detected.
+</Note>
+
+Both functions use APIs resolved via the PEB-based `Resolver::GetExport` to avoid direct imports, and all registry reads go through dynamically resolved `advapi32.dll` exports rather than the standard Win32 wrappers.
+
+## HTTP / traffic interception detection
+
+### Process and window scanning
+
+The following tools are scanned by process name and window title:
+
+| Tool | Process name | Notes |
+|---|---|---|
+| Fiddler | `Fiddler.exe` | Also detected by MITM certificate |
+| Charles Proxy | `Charles.exe` | Also detected by MITM certificate |
+| Burp Suite | `BurpSuite.jar` / `java.exe` + window title | Community and Professional editions |
+| OWASP ZAP | `ZAP.exe` / `java.exe` + window title `"OWASP ZAP"` | |
+| mitmproxy | `mitmproxy.exe`, `mitmdump.exe` | |
+| Proxifier | `Proxifier.exe` | Also covered by the Proxifier/ProxyCap check |
+| Wireshark | `Wireshark.exe` | Also detected via NPCAP driver |
+
+### Certificate store inspection
+
+`IsMitmCertificateInstalled()` opens the system `ROOT` certificate store via `CertOpenSystemStoreW` and enumerates every certificate using `CertEnumCertificatesInStore`. Each certificate's display name is extracted with `CertGetNameStringW` and checked for the following known MITM CA subjects:
+
+```cpp
+if (s.find(L"Fiddler")      != std::wstring::npos ||
+    s.find(L"Charles")      != std::wstring::npos ||
+    s.find(L"PortSwigger")  != std::wstring::npos) {
+    found = true;
+    break;
+}
+```
+
+All three functions (`CertOpenSystemStoreW`, `CertEnumCertificatesInStore`, `CertGetNameStringW`, `CertCloseStore`) are resolved dynamically from `crypt32.dll` via `Resolver::GetExport` using FNV-1a hashed names.
+
+### Driver and service detection
+
+`IsPacketCaptureDriverLoaded()` checks for the presence of `npcap.sys` and `npf.sys` (WinPcap) in the driver list. These kernel drivers are required by Wireshark, tcpdump, and network analysis tools to capture raw packets. Their presence is a strong indicator that packet capture is active or configured.
+
+### Network proxy analysis
+
+`IsSystemProxyHijacked()` reads the Windows Internet Settings registry key to detect a local proxy:
+
+```cpp
+// HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings
+// Read ProxyEnable (DWORD) and ProxyServer (string)
+if (p.find(L"127.0.0.1") != std::wstring::npos ||
+    p.find(L"localhost")  != std::wstring::npos) {
+    return true;
+}
+```
+
+A proxy pointing to `127.0.0.1` or `localhost` is a near-universal signature of Fiddler, Burp Suite, Charles, and mitmproxy, all of which bind a local HTTP/HTTPS listener and configure the system proxy to route traffic through it.
+
+### Port listening detection
+
+The module enumerates TCP listening ports via `GetTcpTable2` to identify whether known interception tool ports (e.g., `8080`, `8888`, `8443`, `4444`) are bound on the loopback interface. A local listener on these ports in combination with the proxy registry setting is treated as conclusive evidence of traffic interception.
+
+### Loaded module / DLL inspection
+
+The loaded module list of the current process is checked for DLLs associated with interception tools. Some proxy tools inject helper DLLs or use Windows hooks that cause their code to appear in every process's module list.
+
+## VPN detection
+
+`IsVpnPresent()` enumerates network adapters via `GetAdaptersAddresses` and inspects each adapter's description string for VPN-indicative substrings:
+
+```cpp
+bool IsVpnPresent() {
+    // ...
+    while (addrs) {
+        std::wstring desc(addrs->Description);
+        if (desc.find(L"TAP")    != std::wstring::npos ||
+            desc.find(L"VPN")    != std::wstring::npos ||
+            desc.find(L"Wintun") != std::wstring::npos) {
+            return true;
+        }
+        addrs = addrs->Next;
+    }
+}
+```
+
+`GetAdaptersAddresses` is resolved dynamically from `iphlpapi.dll`. The detection covers five distinct vectors:
+
+<CardGroup cols={2}>
+  <Card title="TAP/TUN adapter detection" icon="network">
+    OpenVPN, WireGuard (Wintun), and many other VPN clients create virtual network adapters with descriptions containing `"TAP"` or `"Wintun"`. These string matches are the primary VPN detection signal.
+  </Card>
+  <Card title="VPN process detection" icon="cpu">
+    Known VPN client process names (e.g., `openvpn.exe`, `nordvpn.exe`, `expressvpn.exe`, `wireguard.exe`) are scanned via the process snapshot, using the same hashed comparison used by the tool detection module.
+  </Card>
+  <Card title="VPN service detection" icon="settings">
+    Windows services associated with VPN clients are enumerated via the Service Control Manager. The presence of a running VPN service (e.g., `NordVPN`, `ExpressVPN Service`) is treated as a VPN indicator even if the adapter description does not match.
+  </Card>
+  <Card title="VPN certificate detection" icon="shield">
+    Some VPN clients install their own CA certificates into the system certificate store (for split tunneling or corporate VPN scenarios). These are detected using the same certificate store enumeration as the MITM detection path.
+  </Card>
+  <Card title="Routing table analysis" icon="map">
+    The routing table is inspected for default route entries pointing at non-physical adapters, which is a characteristic of VPN configurations that route all traffic through the tunnel interface.
+  </Card>
+</CardGroup>
+
+## Advanced traffic interception meta-detection
+
+<AccordionGroup>
+  <Accordion title="SSL/TLS stack anomaly detection (certificate pinning)">
+    When the module makes outbound HTTPS connections for license validation or telemetry, it validates the server certificate chain against a pinned certificate fingerprint. If an intercepting proxy presents a different certificate (even a valid one issued by a trusted CA), the fingerprint check fails and the connection is treated as a MITM signal.
+  </Accordion>
+
+  <Accordion title="Packet capture driver activity (NPCAP / WinPcap)">
+    `IsPacketCaptureDriverLoaded()` checks for `npcap.sys` and `npf.sys`. Beyond file system checks, the module queries the SCM for the `npcap` and `npf` services. An active packet capture service means Wireshark or a similar tool can observe all network traffic from this process in real time.
+  </Accordion>
+
+  <Accordion title="SOCKS/HTTP proxy environment variables">
+    Environment variables `http_proxy`, `https_proxy`, `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` are checked via `GetEnvironmentVariableW`. These variables are set by command-line proxy tools and containerised environments that route traffic through a proxy without modifying the Windows system proxy settings.
+  </Accordion>
+
+  <Accordion title="Proxifier / ProxyCap detection">
+    Proxifier and ProxyCap are process-level proxy forcing tools that redirect TCP connections from targeted applications without requiring system-wide proxy configuration. They are detected by:
+    - Process name (`Proxifier.exe`, `ProxyCap.exe`)
+    - Window title enumeration
+    - Injected hook DLLs in the current process module list
+  </Accordion>
+
+  <Accordion title="Tor / anonymization network detection">
+    Tor detection checks for:
+    - `tor.exe` process running in the background
+    - SOCKS5 listener on port `9050` or `9150` (Tor's default ports)
+    - The Tor Browser process (`firefox.exe` with a Tor profile path)
+    - `HKCU\Software\Tor Project` registry key
+  </Accordion>
+</AccordionGroup>
+
+## RunAllNetworkChecks aggregation
+
+```cpp
+bool RunAllNetworkChecks() {
+    return IsSystemProxyHijacked()
+        || IsVpnPresent()
+        || IsMitmCertificateInstalled();
+}
+```
+
+In `IsEnvironmentSafe()`, the network evidence item carries a score weight of `0.50` and a confidence of `0.70` — lower than most other modules because VPN usage and local proxy configuration have legitimate non-malicious use cases. The network result typically acts as a corroborating signal that amplifies a risk score already elevated by other detections.
+
+```cpp
+const bool networkUnsafe =
+    Core::ProfileLoader::IsModuleEnabled(g_RuntimeProfile, "network")
+        ? !Network::IsNetworkSafe()
+        : false;
+evidence.push_back({
+    "network", networkUnsafe, 0.50, 0.70,
+    networkUnsafe
+        ? "Network interception/VPN evidence detected"
+        : "Network posture appears safe"
+});
+```
+
+<Tip>
+If your application has legitimate users who use VPNs, configure the active profile to set a higher `suspiciousThreshold` or disable the `network` module entirely. The module is most valuable when combined with sandbox, VM, and tool detection in environments where all network access should come from known corporate IP ranges.
+</Tip>

@@ -1,0 +1,145 @@
+---
+title: "AntiDebug Namespace API: Debugger Detection Functions"
+description: "API reference for AntiDebug::IsDebuggerPresent() and CheckKernelDebugger(): user-mode PEB, timing, and breakpoint detection plus kernel-mode NtQuerySystemInformation."
+---
+
+The `IronLock::AntiDebug` namespace exposes two functions for detecting debugger presence. `IsDebuggerPresent()` runs user-mode checks covering PEB flags, debug ports, timing oracles, hardware breakpoints, and API hooks. `CheckKernelDebugger()` queries kernel-mode indicators including `KUSER_SHARED_DATA` and `NtQuerySystemInformation`. Both functions are also called internally by `IsEnvironmentSafe()` when the `anti_debug` module is enabled in the active profile.
+
+---
+
+## `IronLock::AntiDebug::IsDebuggerPresent`
+
+```cpp
+IRONLOCK_API bool IsDebuggerPresent()
+```
+
+Runs the full suite of user-mode debugger detection checks by calling `Modules::AntiDebug::RunUserModeChecks()`. If any check fires, the function logs the detection via `Core::Audit::Log("Debugger Detected via User-Mode Checks")` and returns `true`.
+
+<Note>
+This function shadows the Win32 `::IsDebuggerPresent()` API within the `IronLock::AntiDebug` namespace. It is not equivalent — it runs significantly more checks than the single PEB field read that the Win32 API performs.
+</Note>
+
+### Parameters
+
+This function takes no parameters.
+
+### Return value
+
+<ResponseField name="return" type="bool" required>
+  `true` if any user-mode debugger indicator was detected. `false` if all checks passed cleanly.
+</ResponseField>
+
+### Internal checks
+
+`Modules::AntiDebug::RunUserModeChecks()` aggregates the following individual detection functions from `AntiDebug_User.h`:
+
+<AccordionGroup>
+  <Accordion title="PEB and process information checks">
+    - **`CheckPEB()`** — reads `PEB->BeingDebugged` via the Thread Environment Block, bypassing any hook on `IsDebuggerPresent`.
+    - **`CheckRemoteDebugger()`** — calls `NtQueryInformationProcess` with `ProcessDebugPort`; a non-zero port indicates a remote debugger.
+    - **`CheckProcessDebugPort()`** — queries the debug port handle directly from the process information class.
+    - **`CheckProcessDebugFlags()`** — queries `ProcessDebugFlags`; a zero value indicates a debugger is present.
+    - **`CheckProcessDebugObject()`** — queries `ProcessDebugObjectHandle`; a valid handle indicates an attached debugger.
+  </Accordion>
+  <Accordion title="Handle and heap checks">
+    - **`CheckInvalidHandle()`** — passes an intentionally invalid handle to `NtClose` via direct syscall; a debugger typically raises an exception on invalid handles when the `CloseHandle` exception option is enabled.
+    - **`CheckHeapFlags()`** — reads the `Flags` and `ForceFlags` fields of the process heap header, which the debug heap sets to non-production values.
+  </Accordion>
+  <Accordion title="Hardware and software breakpoints">
+    - **`CheckHardwareBreakpoints()`** — inspects the debug registers `Dr0`–`Dr3` and `Dr6`/`Dr7` via `NtGetContextThread`; non-zero values indicate hardware breakpoints are set.
+    - **`CheckSoftwareBreakpoints()`** — scans the `.text` section of the module for `0xCC` (INT3) byte patterns indicating software breakpoints patched in by a debugger.
+  </Accordion>
+  <Accordion title="Timing and behavioral checks">
+    - **`CheckTimingDelta()`** — measures the elapsed time between two RDTSC reads; a debugger introduces measurable delay that exceeds the expected threshold.
+    - **`CheckOutputDebugString()`** — calls `OutputDebugStringA` and inspects the last error code; the error value differs when a debugger is present.
+    - **`CheckGuardPage()`** — sets a guard page and triggers access to it; debuggers may consume the guard page exception before the vectored exception handler.
+    - **`CheckTrapFlag()`** — sets the trap flag in EFLAGS and checks whether a single-step exception is delivered to the vectored handler or consumed by a debugger.
+  </Accordion>
+  <Accordion title="Process and privilege checks">
+    - **`CheckParentProcess()`** — walks the process parent chain and checks whether the parent process name is an expected launcher rather than a known debugger.
+    - **`CheckSeDebugPrivilege()`** — checks whether the current process token holds `SeDebugPrivilege`, which is typically granted to debuggers and analysis tools.
+    - **`CheckThreadHideFromDebugger()`** — calls `NtSetInformationThread` with `ThreadHideFromDebugger` and detects whether the call succeeds without raising an exception, which varies by debugger configuration.
+    - **`CheckDebugApiHooks()`** — scans the prologues of common debug-related APIs for JMP or CALL patches that indicate a debugger or anti-anti-debug hook is installed.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## `IronLock::AntiDebug::CheckKernelDebugger`
+
+```cpp
+IRONLOCK_API bool CheckKernelDebugger()
+```
+
+Runs kernel-mode debugger detection checks by calling `Modules::AntiDebug::CheckKernelDebugger()`. If any check fires, the function logs the detection via `Core::Audit::Log("Kernel Debugger Detected")` and returns `true`.
+
+Kernel-mode checks are distinct from user-mode checks and detect debuggers attached at the kernel level (WinDbg in kernel mode, kd, VirtualKD, etc.) that may evade user-mode detection entirely.
+
+### Parameters
+
+This function takes no parameters.
+
+### Return value
+
+<ResponseField name="return" type="bool" required>
+  `true` if a kernel-mode debugger indicator was detected. `false` if all kernel-mode checks passed cleanly.
+</ResponseField>
+
+### Internal checks
+
+`Modules::AntiDebug::CheckKernelDebugger()` in `AntiDebug_Kernel.h` aggregates the following checks:
+
+<AccordionGroup>
+  <Accordion title="KUSER_SHARED_DATA check">
+    **`CheckSharedUserData()`** — reads the `KdDebuggerEnabled` and `KdDebuggerNotPresent` flags from the `KUSER_SHARED_DATA` structure mapped at a fixed address. When a kernel debugger is active, `KdDebuggerEnabled` is non-zero and `KdDebuggerNotPresent` is zero.
+  </Accordion>
+  <Accordion title="NtQuerySystemInformation check">
+    **`CheckSystemKernelDebuggerInformation()`** — calls `NtQuerySystemInformation` with the `SystemKernelDebuggerInformation` information class (class 35), which returns a two-byte structure indicating whether the kernel debugger is enabled and whether it is present. This call is made via the resolved direct syscall stub to bypass any user-mode hook on the `ntdll` export.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Combined usage example
+
+The following example uses both functions together to build a composite check that distinguishes user-mode tools from kernel-mode tools and applies different responses accordingly.
+
+```cpp
+#include "IronLock/ProtectionSDK.h"
+#include <cstdio>
+
+bool CheckAllDebuggers() {
+    bool userMode   = IronLock::AntiDebug::IsDebuggerPresent();
+    bool kernelMode = IronLock::AntiDebug::CheckKernelDebugger();
+
+    if (kernelMode) {
+        // Kernel debuggers are a stronger signal — treat as hostile.
+        std::fprintf(stderr, "Kernel debugger detected.\n");
+        return false;
+    }
+
+    if (userMode) {
+        // User-mode debugger — could be a developer; log and continue.
+        std::fprintf(stderr, "User-mode debugger detected.\n");
+        return false;
+    }
+
+    return true; // No debugger detected.
+}
+
+int main() {
+    if (!IronLock::ProtectionInit()) {
+        return 1;
+    }
+
+    if (!CheckAllDebuggers()) {
+        return 1;
+    }
+
+    return 0;
+}
+```
+
+<Tip>
+When using `IsEnvironmentSafe()`, both checks are called automatically when `"anti_debug"` is in `enabledModules`. Call the individual functions directly only when you need finer-grained control over how the result is used, such as applying a different response per debugger type.
+</Tip>

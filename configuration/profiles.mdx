@@ -1,0 +1,172 @@
+---
+title: "Protection Profiles: Configuring IronLock Modules"
+description: "Profile files (TOML, YAML, or JSON) control which detection modules are active and their aggressiveness. Point to one with the IRONLOCK_PROFILE environment variable."
+---
+
+A protection profile is a TOML, YAML, or JSON file that declares which IronLock detection modules are active, how aggressively they flag suspicious behavior, and how the policy engine and response system behave at runtime. Every field maps directly to a field in `ProfileConfig` (`src/core/ProfileConfig.h`). If no profile is specified, the SDK falls back to safe defaults defined in `ProfileConfig::SafeDefaults()`.
+
+## Loading a profile
+
+Set the `IRONLOCK_PROFILE` environment variable to the absolute path of your profile file before your process calls `ProtectionInit()`. The loader reads the variable inside `ProtectionInit()` (`src/IronLock.cpp:30`) and falls back to safe defaults if the path cannot be opened.
+
+```cpp
+// src/IronLock.cpp — relevant excerpt
+if (const char* profilePath = std::getenv("IRONLOCK_PROFILE")) {
+    if (auto loaded = Core::ProfileLoader::LoadFromPath(profilePath)) {
+        profile = *loaded;
+        Core::Audit::Log(std::string("Profile loaded: ") + profilePath);
+    } else {
+        Core::Audit::Log("Profile load failed; using safe defaults");
+    }
+}
+```
+
+<Steps>
+  <Step title="Choose or author a profile file">
+    Select one of the three built-in profiles from the `profiles/` directory, or write your own using the schema reference below.
+  </Step>
+  <Step title="Set the environment variable">
+    ```bash
+    export IRONLOCK_PROFILE=/path/to/profiles/release-hardened.yaml
+    ```
+    On Windows, set `IRONLOCK_PROFILE` in the process environment before the executable launches.
+  </Step>
+  <Step title="Call ProtectionInit()">
+    ```cpp
+    #include "IronLock/ProtectionSDK.h"
+
+    int main() {
+        if (!IronLock::ProtectionInit()) {
+            return 1;
+        }
+        // ...
+    }
+    ```
+    `ProtectionInit()` reads `IRONLOCK_PROFILE`, loads and migrates the file, then initializes the policy engine and response system with the resolved configuration.
+  </Step>
+</Steps>
+
+<Note>
+  If `IRONLOCK_PROFILE` is not set, the SDK initializes with `ProfileConfig::SafeDefaults()`, which is equivalent to `safe-default.toml` but does not require a file on disk.
+</Note>
+
+## Built-in profiles
+
+IronLock ships three reference profiles in the `profiles/` directory. Each targets a different stage of the software lifecycle.
+
+<CodeGroup>
+
+```toml safe-default.toml
+schema_version = 2
+enabled_modules = ["anti_debug", "integrity", "sandbox", "analysis_tools"]
+aggressiveness = 35
+response_policy = "balanced"
+virtualization_scope = "sensitive"
+mode = "default"
+```
+
+```yaml release-hardened.yaml
+schema_version: 2
+enabled_modules: [anti_debug, anti_vm, integrity, sandbox, network, analysis_tools]
+aggressiveness: 60
+response_policy: adaptive
+virtualization_scope: broad
+mode: hardened
+```
+
+```json qa-deterministic.json
+{
+  "schema_version": 2,
+  "enabled_modules": ["anti_debug", "integrity", "sandbox"],
+  "aggressiveness": 20,
+  "response_policy": "balanced",
+  "virtualization_scope": "sensitive",
+  "mode": "deterministic"
+}
+```
+
+</CodeGroup>
+
+<CardGroup cols={3}>
+  <Card title="safe-default" icon="shield">
+    Balanced coverage for development and internal builds. Enables four modules at aggressiveness 35 with the `balanced` policy. VM detection and network inspection are disabled to avoid noise on developer machines.
+  </Card>
+  <Card title="release-hardened" icon="lock">
+    Full module set at aggressiveness 60 with the `adaptive` policy and `broad` virtualization scope. Intended for production binaries where maximum detection coverage outweighs the risk of occasional false positives.
+  </Card>
+  <Card title="qa-deterministic" icon="flask-conical">
+    Reduced module set at aggressiveness 20 in `deterministic` mode. Response timing and variant selection become deterministic, so automated tests produce consistent, reproducible outcomes.
+  </Card>
+</CardGroup>
+
+<Warning>
+  The `release-hardened` profile activates the `anti_vm` module with `virtualization_scope: broad`. This increases the likelihood of false positives for users running your software inside legitimate virtual machines (e.g., corporate VDI environments, developer VMs). Evaluate your user base before shipping a binary built against this profile.
+</Warning>
+
+<Tip>
+  Use `qa-deterministic.json` in CI/CD pipelines. Setting `mode: deterministic` causes `ConfigureDeterministicMode(true)` to be called during `ProtectionInit()`, which replaces RDTSC-based entropy with fixed seeds throughout the response system. This makes every test run produce the same response decisions regardless of timing.
+</Tip>
+
+## Profile schema reference
+
+The loader (`ProfileLoader::LoadFromPath`) accepts `=` (TOML) and `:` (YAML/JSON) key-value separators. It strips quotes, trims whitespace, and calls `MigrateToCurrent()` before returning a `ProfileConfig`. All fields are optional; omitted fields fall back to the values in `ProfileConfig::SafeDefaults()`.
+
+<ParamField path="schema_version" type="integer" required default="1">
+  Profile format version. The current version is `2`. Profiles at version 1 are automatically migrated: the `strict` response policy is remapped to `balanced` and aggressiveness is capped at 45.
+</ParamField>
+
+<ParamField path="enabled_modules" type="string[]" default='["anti_debug", "integrity", "sandbox"]'>
+  List of detection module identifiers to activate. Only modules listed here are consulted during `IsEnvironmentSafe()`. Valid values:
+
+  - `anti_debug` — user-mode and kernel debugger checks
+  - `anti_vm` — virtual machine fingerprint detection
+  - `integrity` — `.text` section hash and API hook detection
+  - `sandbox` — sandbox artifact detection
+  - `network` — VPN and network interception detection
+  - `analysis_tools` — background analysis tool detection
+</ParamField>
+
+<ParamField path="aggressiveness" type="integer" default="35" placeholder="1–100">
+  A value from 1 to 100 controlling how sensitively modules flag suspicious conditions. Higher values catch more threats but increase the rate of false positives. The `safe-default` profile uses 35; `release-hardened` uses 60; `qa-deterministic` uses 20.
+</ParamField>
+
+<ParamField path="response_policy" type="string" default='"balanced"'>
+  Selects the active policy preset loaded by `PolicyEngine::Initialize()`. Accepted values are `"balanced"` and `"adaptive"`. See [Policy Engine](/configuration/policy-engine) for the threshold values associated with each preset.
+</ParamField>
+
+<ParamField path="virtualization_scope" type="string" default='"sensitive"'>
+  Controls how broadly the VM detection module (`anti_vm`) searches for virtualization artifacts.
+
+  - `"sensitive"` — checks only the most reliable, low-noise indicators
+  - `"broad"` — checks a wider set of indicators including those that can trigger on some bare-metal systems with VT-x enabled
+</ParamField>
+
+<ParamField path="mode" type="string" default='"default"'>
+  Sets the SDK's behavioral mode, mapped to the `ProfileMode` enum in `ProfileConfig.h`.
+
+  - `"default"` — standard production behavior with entropy-seeded response variants
+  - `"hardened"` — enables additional protections and tightens internal state validation (used by `release-hardened`)
+  - `"deterministic"` — disables RDTSC entropy so that response selection and timing are reproducible; intended for automated testing
+</ParamField>
+
+## Schema migration
+
+When `LoadFromPath` reads a profile whose `schema_version` is less than `2`, it automatically calls `MigrateToCurrent()`:
+
+```cpp
+// src/core/ProfileConfig.cpp
+ProfileConfig ProfileLoader::MigrateToCurrent(const ProfileConfig& input, uint32_t* migratedFrom) {
+    ProfileConfig out = input;
+    if (input.schemaVersion < kCurrentSchemaVersion) {
+        if (migratedFrom) *migratedFrom = input.schemaVersion;
+        out.schemaVersion = kCurrentSchemaVersion;
+        if (out.responsePolicy == "strict") {
+            out.responsePolicy = "balanced";
+            out.aggressiveness = std::min<uint8_t>(out.aggressiveness, 45);
+        }
+    }
+    return out;
+}
+```
+
+No action is required from you; migration is silent. If you need to detect that migration occurred, call `MigrateToCurrent()` directly and inspect the `migratedFrom` output parameter.

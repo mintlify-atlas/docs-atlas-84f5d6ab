@@ -1,0 +1,129 @@
+---
+title: "Network Namespace API: Traffic Interception Detection"
+description: "API reference for IronLock::Network::IsNetworkSafe() and IsVpnActive(): detects HTTP proxies, MITM certificates, packet capture drivers, and VPN adapters."
+---
+
+The `IronLock::Network` namespace exposes two functions for evaluating the integrity of the network environment. `IsNetworkSafe()` is the aggregate check that covers all forms of traffic interception — proxy tools, MITM certificates, packet capture drivers, and anonymization networks — and returns `false` when any threat is detected. `IsVpnActive()` is a focused check that returns `true` specifically when a VPN adapter or service is present. `IsNetworkSafe()` is called internally by `IsEnvironmentSafe()` when the `network` module is enabled in the active profile.
+
+---
+
+## `IronLock::Network::IsNetworkSafe`
+
+```cpp
+IRONLOCK_API bool IsNetworkSafe()
+```
+
+Runs all network interception checks by calling `Modules::Network::RunAllNetworkChecks()` and returning the inverse of the result. If the checks detect any interception, the function logs the detection via `Core::Audit::Log("Network Interception/VPN Detected")` and returns `false`.
+
+<Note>
+The return value semantics are inverted compared to the other module functions. This function returns `true` when the network is safe and `false` when a threat is detected — the opposite of `IsRunningInVM()`, `IsRunningInSandbox()`, and similar functions that return `true` on detection. The internal implementation is `return !Modules::Network::RunAllNetworkChecks()`.
+</Note>
+
+### Parameters
+
+This function takes no parameters.
+
+### Return value
+
+<ResponseField name="return" type="bool" required>
+  `true` when no network interception, proxy, MITM certificate, or packet capture threat is detected — the network environment is safe. `false` when any network check fires, indicating that traffic may be monitored or intercepted.
+</ResponseField>
+
+### Internal checks
+
+`Modules::Network::RunAllNetworkChecks()` aggregates the following individual detection functions from `NetworkProtection.h`:
+
+<AccordionGroup>
+  <Accordion title="HTTP interception checks">
+    **`IsHttpInterceptorPresent()`** — detects HTTP proxy tools that intercept application traffic for analysis. Checks for Fiddler (`FiddlerRoot` certificate, `localhost:8888` proxy), Burp Suite (`localhost:8080` proxy, PortSwigger CA certificate), Charles Proxy (`localhost:8888`, Charles CA), and mitmproxy (`localhost:8080`, mitmproxy certificates). Inspection includes the system proxy registry settings (`HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`), environment variables (`HTTP_PROXY`, `HTTPS_PROXY`), and the WinHTTP default proxy configuration.
+
+    **`IsSystemProxyHijacked()`** — reads the system-wide proxy configuration from both the registry and `WinHttpGetIEProxyConfigForCurrentUser`. Returns `true` if a proxy is configured that points to a local port associated with a known interception tool, or if the proxy was configured very recently (indicating it may have been injected by an analysis environment setup script).
+  </Accordion>
+  <Accordion title="Certificate checks">
+    **`IsMitmCertificateInstalled()`** — enumerates the Windows certificate stores (`ROOT`, `CA`) using `CertOpenSystemStore` and `CertEnumCertificatesInStore`. Checks each certificate's subject and issuer common name against known MITM tool CA names including `"DO_NOT_TRUST_FiddlerRoot"`, `"PortSwigger CA"`, `"Charles Proxy CA"`, `"mitmproxy"`, and other commonly used self-signed interception certificates.
+  </Accordion>
+  <Accordion title="VPN and anonymization checks">
+    **`IsVpnPresent()`** — enumerates network adapters via `GetAdaptersInfo` and checks adapter names and descriptions for TAP/TUN driver strings (`"TAP-Windows"`, `"TAP-Win32"`) used by OpenVPN and WireGuard. Also queries the SCM (`OpenSCManager`, `OpenService`) for running VPN services and checks for known VPN process names.
+
+    **`IsAnonymizationNetworkActive()`** — checks for Tor indicators including the `127.0.0.1:9050` SOCKS proxy, the `tor.exe` process, and the Tor Browser bundle directory artifacts. Also checks for I2P and other anonymization network indicators.
+  </Accordion>
+  <Accordion title="Packet capture checks">
+    **`IsPacketCaptureDriverLoaded()`** — queries the SCM for running packet capture drivers including `npcap` (Npcap), `npf` (WinPcap), and enumerates kernel drivers for related names. Returns `true` if any packet capture driver is active, which indicates tools like Wireshark may be capturing network traffic.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## `IronLock::Network::IsVpnActive`
+
+```cpp
+IRONLOCK_API bool IsVpnActive()
+```
+
+Runs a focused VPN detection check by calling `Modules::Network::IsVpnPresent()` directly, without running the full network check suite.
+
+### Parameters
+
+This function takes no parameters.
+
+### Return value
+
+<ResponseField name="return" type="bool" required>
+  `true` if a VPN adapter, TAP/TUN driver, or known VPN service is detected. `false` if no VPN indicators are present.
+</ResponseField>
+
+<Tip>
+`IsVpnActive()` is a subset of what `IsNetworkSafe()` checks. Use `IsVpnActive()` when you only care about VPN presence — for example, to show a warning to the user — rather than treating VPN use as a hard security threat. Use `IsNetworkSafe()` (or `IsEnvironmentSafe()`) when you want the full interception threat picture.
+</Tip>
+
+---
+
+## Usage examples
+
+### Checking network safety before a sensitive operation
+
+```cpp
+#include "IronLock/ProtectionSDK.h"
+#include <cstdio>
+
+bool PerformLicenseValidation() {
+    // Verify the network is not being intercepted before contacting
+    // the license server.
+    if (!IronLock::Network::IsNetworkSafe()) {
+        std::fprintf(stderr, "Network interception detected. Aborting license check.\n");
+        return false;
+    }
+
+    // Proceed with license server communication.
+    return ContactLicenseServer();
+}
+```
+
+### VPN check with user notification
+
+```cpp
+#include "IronLock/ProtectionSDK.h"
+#include <cstdio>
+
+void CheckVpnAndWarn() {
+    if (IronLock::Network::IsVpnActive()) {
+        // VPN present — warn the user but do not block.
+        ShowDialog("A VPN is active. Some features may be unavailable.");
+    }
+}
+```
+
+### Combined network and integrity check
+
+```cpp
+#include "IronLock/ProtectionSDK.h"
+
+bool IsSecureForNetworkOperation() {
+    return IronLock::Network::IsNetworkSafe()
+        && IronLock::Integrity::CheckSelfIntegrity();
+}
+```
+
+<Warning>
+The `network` module is not enabled by `Core::ProfileConfig::SafeDefaults()`. To activate network checks when using `IsEnvironmentSafe()`, you must explicitly include `"network"` in the `enabledModules` list of a custom profile, or call `IsNetworkSafe()` directly in your application.
+</Warning>

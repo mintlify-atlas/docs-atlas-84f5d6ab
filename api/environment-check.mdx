@@ -1,0 +1,193 @@
+---
+title: "IsEnvironmentSafe: Aggregate Threat Evaluation API"
+description: "API reference for IsEnvironmentSafe(): runs all enabled modules, aggregates weighted evidence, evaluates the policy engine, and triggers a tiered threat response."
+---
+
+`IsEnvironmentSafe()` is the primary entry point for runtime threat evaluation. It executes every enabled protection module, packages each result into a weighted `Core::Evidence` struct, submits the full evidence vector to the policy engine, and — if the computed threat tier is `SUSPICIOUS` or `HOSTILE` — triggers a response and invokes the registered `TripwireCallback`. You can call this function at any point after a successful `ProtectionInit()`, and it is safe to call repeatedly.
+
+---
+
+## `IronLock::IsEnvironmentSafe`
+
+```cpp
+IRONLOCK_API bool IsEnvironmentSafe()
+```
+
+### Parameters
+
+This function takes no parameters.
+
+### Return value
+
+<ResponseField name="return" type="bool" required>
+  `true` when the policy engine assigns `ResponseTier::NONE` or `ResponseTier::MONITOR` — meaning no response was triggered and execution should continue normally. `false` when the tier is `SUSPICIOUS` or `HOSTILE` — meaning a response has already been dispatched and the tripwire callback (if registered) has been invoked.
+</ResponseField>
+
+<Warning>
+When this function returns `false`, `Core::Response::Trigger()` has already executed. Depending on the active response tier and the selected response action (silent corruption, misdirection, delayed crash, or hard termination), the process state may be compromised or the process may already be in the process of terminating. Do not rely on application state being coherent after a `false` return.
+</Warning>
+
+---
+
+## Module execution sequence
+
+Each module is gated by `Core::ProfileLoader::IsModuleEnabled()`. If a module is not listed in `enabledModules` in the active profile, its check is skipped and the corresponding evidence entry is recorded as `suspicious = false`.
+
+| Evidence key | Module function called | Score | Confidence |
+|---|---|---|---|
+| `anti_debug.user` | `AntiDebug::IsDebuggerPresent()` | `0.90` | `0.95` |
+| `anti_debug.kernel` | `AntiDebug::CheckKernelDebugger()` | `1.00` | `0.90` |
+| `anti_vm` | `AntiVM::IsRunningInVM()` | `0.65` | `0.75` |
+| `sandbox` | `Sandbox::IsRunningInSandbox()` | `0.75` | `0.80` |
+| `network` | `!Network::IsNetworkSafe()` | `0.50` | `0.70` |
+| `integrity` | `!Integrity::CheckSelfIntegrity()` | `0.95` | `0.95` |
+| `analysis_tools` | `Modules::Tools::RunAllToolChecks()` | `0.80` | `0.85` |
+
+Both `anti_debug.user` and `anti_debug.kernel` share the same module enable flag (`"anti_debug"`). Disabling that module skips both checks.
+
+The network evidence entry records `true` when `IsNetworkSafe()` returns `false` (i.e., when the network is considered unsafe). Likewise, the integrity evidence entry records `true` when `CheckSelfIntegrity()` returns `false` (i.e., when integrity has been violated).
+
+---
+
+## Evidence structure
+
+Each module result is packaged into a `Core::Evidence` struct before being passed to the policy engine:
+
+```cpp
+struct Evidence {
+    std::string check;       // Evidence key (e.g., "anti_debug.user")
+    bool suspicious;         // true if the check fired
+    double score;            // Contribution weight when suspicious
+    double confidence;       // Reliability of this check
+    std::string reason;      // Human-readable description of the finding
+};
+```
+
+---
+
+## Evaluation context
+
+After collecting all evidence, an `EvaluationContext` is constructed to inform policy acceleration and deferral logic:
+
+```cpp
+Core::EvaluationContext ctx{};
+ctx.highValueTarget        = integrityUnsafe || kernelDbg;
+ctx.userFacingCriticalPath = !toolsDetected;
+```
+
+<ResponseField name="highValueTarget" type="bool">
+  Set to `true` when either `integrity` or `anti_debug.kernel` evidence is `suspicious`. Signals to the policy engine that the target is of elevated interest to an attacker, which can accelerate escalation to a higher response tier.
+</ResponseField>
+
+<ResponseField name="userFacingCriticalPath" type="bool">
+  Set to `true` when no analysis tools are detected. When `false` (tools present), the policy engine may defer response actions to avoid triggering during automated analysis that the operator has sanctioned.
+</ResponseField>
+
+---
+
+## Policy engine evaluation
+
+`Core::PolicyEngine::Evaluate()` computes a weighted risk score from the evidence vector, applies threshold comparisons from the active `Policy` (loaded by name from `responsePolicy` in the profile), and returns a `PolicyDecision`:
+
+```cpp
+struct PolicyDecision {
+    std::string policy;          // Active policy name (e.g., "balanced")
+    double riskScore;            // Aggregate weighted risk score
+    double confidence;           // Aggregate confidence
+    ResponseTier tier;           // NONE, MONITOR, SUSPICIOUS, or HOSTILE
+    bool deferred;               // Response deferred by policy
+    bool accelerated;            // Response accelerated by high-value context
+    std::vector<Evidence> evidence;
+    ThreatLevel mappedThreat;    // SILENT, MISDIRECT, DELAYED_CRASH, or HARD_TERMINATE
+};
+```
+
+---
+
+## Response dispatch
+
+`Core::Response::TickUsage()` is called on every invocation of `IsEnvironmentSafe()`, incrementing the usage counter used by `USAGE_MILESTONE` trigger conditions.
+
+If `decision.tier` is `SUSPICIOUS` or `HOSTILE`:
+
+1. `Core::Response::SelectForThreat("environment", decision.mappedThreat)` selects a `ResponseDecision` (including the specific `ThreatLevel` action and trigger condition).
+2. `Core::Response::Trigger(responseDecision)` executes the selected response.
+3. The registered `TripwireCallback` is called with `static_cast<int>(decision.tier)` as the `reason` argument.
+
+| `ThreatLevel` | Response behavior |
+|---|---|
+| `SILENT` | Silently corrupts internal state; application continues with subtly wrong results. |
+| `MISDIRECT` | Returns plausible but incorrect data to mislead analysis. |
+| `DELAYED_CRASH` | Schedules a crash after a configurable delay. |
+| `HARD_TERMINATE` | Calls `NtTerminateProcess(0, 0)` via direct syscall immediately. |
+
+---
+
+## Audit logging
+
+All module results are written to the internal audit log via `Core::Audit::LogEvent`. The policy decision is also recorded with its policy name, risk score, confidence, tier integer, deferred flag, and accelerated flag, using the category key `"policy.decision"`.
+
+---
+
+## Examples
+
+### Basic aggregate check
+
+```cpp
+#include "IronLock/ProtectionSDK.h"
+
+int main() {
+    if (!IronLock::ProtectionInit()) {
+        return 1;
+    }
+
+    if (!IronLock::IsEnvironmentSafe()) {
+        // A response has been triggered; do not continue.
+        return 1;
+    }
+
+    // Safe to proceed.
+    RunApplication();
+    return 0;
+}
+```
+
+### Repeated checks at runtime
+
+```cpp
+#include "IronLock/ProtectionSDK.h"
+
+void OnFrameUpdate() {
+    // Call periodically to detect late-attach debuggers or runtime tampering.
+    if (!IronLock::IsEnvironmentSafe()) {
+        // Response has been dispatched; abort the current operation.
+        return;
+    }
+    ProcessFrame();
+}
+```
+
+### Combined with tripwire for telemetry
+
+```cpp
+#include "IronLock/ProtectionSDK.h"
+#include <cstdio>
+
+int main() {
+    if (!IronLock::ProtectionInit()) {
+        return 1;
+    }
+
+    IronLock::RegisterTripwire([](int reason) {
+        // Telemetry: report that a hostile environment was detected.
+        // reason == 2 (SUSPICIOUS) or 3 (HOSTILE)
+        ReportThreatEvent(reason);
+    });
+
+    if (!IronLock::IsEnvironmentSafe()) {
+        return 1;
+    }
+
+    return 0;
+}
+```

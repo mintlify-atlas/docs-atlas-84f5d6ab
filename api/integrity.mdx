@@ -1,0 +1,136 @@
+---
+title: "Integrity Namespace API: Memory and Code Integrity"
+description: "API reference for Integrity::CheckSelfIntegrity(): triple-redundant PE section hash verification and inline and IAT API hook detection in the running process."
+---
+
+The `IronLock::Integrity` namespace exposes a single function that verifies the in-memory integrity of the running process. It combines cryptographic section verification with runtime hook detection to catch both static tampering (patched PE files, modified code sections) and dynamic tampering (inline hooks, IAT hooks, and injected code). `CheckSelfIntegrity()` is called internally by `IsEnvironmentSafe()` when the `integrity` module is enabled and is one of the highest-weighted evidence sources in the policy engine.
+
+---
+
+## `IronLock::Integrity::CheckSelfIntegrity`
+
+```cpp
+IRONLOCK_API bool CheckSelfIntegrity()
+```
+
+Runs integrity verification by calling `Modules::Memory::VerifySectionIntegrity()` and `Modules::Memory::DetectHooks()`. The function returns `true` only when both checks pass — that is, when section hashes are valid and no API hooks are detected. If either check fails, the function logs the violation via `Core::Audit::Log("Integrity Violation: .text section or API hooks found")` and returns `false`.
+
+The internal implementation is:
+
+```cpp
+bool safe = Modules::Memory::VerifySectionIntegrity() && !Modules::Memory::DetectHooks();
+```
+
+### Parameters
+
+This function takes no parameters.
+
+### Return value
+
+<ResponseField name="return" type="bool" required>
+  `true` when both section integrity verification passes and no API hooks are detected. `false` when either `VerifySectionIntegrity()` returns `false` (section hash mismatch) or `DetectHooks()` returns `true` (hooks present).
+</ResponseField>
+
+<Warning>
+Unlike most other module functions where `true` means a threat is detected, `CheckSelfIntegrity()` returns `true` when the environment is safe and `false` when a threat is detected. This matches the semantics of `IsNetworkSafe()` and the `safe` return convention for integrity checks.
+</Warning>
+
+---
+
+## Internal checks
+
+### Section integrity: `Modules::Memory::VerifySectionIntegrity()`
+
+Verifies that the in-memory content of executable PE sections has not been modified since the module was loaded. The implementation uses a triple-redundant CRC/hash scheme with majority-voting consensus: each section is hashed three times using independent code paths, and the results are compared. A discrepancy between the three hashes (which would indicate in-process memory corruption or a race condition attack) causes the check to fail in addition to the expected case of section content being patched.
+
+The check covers:
+
+- The `.text` section (main executable code)
+- Any additional read-only code sections present in the PE image
+
+Hashes are compared against reference values captured at initialization time. If the module has been loaded into a process where another component has already patched the `.text` section (such as a code-injection framework or a DRM hook), this check will return `false`.
+
+### Hook detection: `Modules::Memory::DetectHooks()`
+
+Scans the prologues of critical API functions exported from system modules for signs of inline patching. The check looks for:
+
+- **JMP patches** — a `0xE9` (near JMP) or `0xFF 0x25` (indirect JMP) instruction at the function entry point, which is the standard way security tools and debugger plugins redirect API calls.
+- **CALL patches** — a `0xE8` (near CALL) at the function prologue, indicating a hook that calls into injected code before returning to the original function.
+- **INT3 / NOP sleds** — unusual prologue byte sequences that indicate code was modified by a breakpoint or patching tool.
+- **IAT hooks** — verifies that Import Address Table entries for system functions point into the expected module image range, detecting cases where an injected DLL has replaced IAT entries to intercept calls.
+
+Functions inspected include critical NT APIs that IronLock itself calls, as well as common security-relevant exports from `ntdll.dll`, `kernel32.dll`, and `kernelbase.dll`.
+
+---
+
+## Evidence weight in `IsEnvironmentSafe()`
+
+The `integrity` evidence entry has the highest weight of any module in the policy engine:
+
+| Evidence key | Score | Confidence |
+|---|---|---|
+| `integrity` | `0.95` | `0.95` |
+
+Additionally, when `integrity` evidence is `suspicious`, `IsEnvironmentSafe()` sets `EvaluationContext::highValueTarget = true`, which signals to the policy engine that the target is of elevated interest — this can accelerate escalation to a higher response tier even if other evidence scores are low.
+
+<Note>
+`"integrity"` is one of the three modules enabled by `Core::ProfileConfig::SafeDefaults()` (alongside `"anti_debug"` and `"sandbox"`), so this check is active out of the box without any custom profile configuration.
+</Note>
+
+---
+
+## Usage examples
+
+### Basic integrity check
+
+```cpp
+#include "IronLock/ProtectionSDK.h"
+#include <cstdio>
+
+int main() {
+    if (!IronLock::ProtectionInit()) {
+        return 1;
+    }
+
+    if (!IronLock::Integrity::CheckSelfIntegrity()) {
+        std::fprintf(stderr,
+            "Integrity check failed: code section modified or API hooks detected.\n");
+        return 1;
+    }
+
+    // Code is unmodified and no hooks are present.
+    return 0;
+}
+```
+
+### Periodic integrity polling
+
+```cpp
+#include "IronLock/ProtectionSDK.h"
+
+void OnSecurityTick() {
+    // Poll periodically to detect hooks or patches applied after startup.
+    if (!IronLock::Integrity::CheckSelfIntegrity()) {
+        // Tampering detected mid-execution — apply your policy.
+        TerminateApplicationGracefully();
+    }
+}
+```
+
+### Combined with anti-debug for highest confidence
+
+```cpp
+#include "IronLock/ProtectionSDK.h"
+
+bool IsUnmodifiedAndUndebugged() {
+    // Combining integrity and kernel debugger checks gives the strongest
+    // assurance against active analysis and code patching.
+    return IronLock::Integrity::CheckSelfIntegrity()
+        && !IronLock::AntiDebug::CheckKernelDebugger()
+        && !IronLock::AntiDebug::IsDebuggerPresent();
+}
+```
+
+<Tip>
+`CheckSelfIntegrity()` is most effective when called at multiple points in the application lifecycle — once at startup (before any sensitive operations), and periodically at runtime. A single check at startup will not detect hooks or patches applied by a debugger after the process is running.
+</Tip>

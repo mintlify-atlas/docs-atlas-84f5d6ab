@@ -1,0 +1,102 @@
+---
+title: "IronLock GUI: Win32 Interface for Binary Protection"
+description: "ilgui is a native Win32 desktop application that provides a point-and-click interface for configuring protection profiles and triggering the IronLock protection engine."
+---
+
+`ilgui` is a lightweight Win32 GUI application that exposes the IronLock protection workflow through a native Windows interface. It provides a profile path field, a report toggle, and a single **PROTECT BINARY** button that arms the SDK with the chosen settings and launches the protection engine. The window is registered with the `WS_EX_ACCEPTFILES` extended style, enabling drag-and-drop of target files directly onto the window. The tool is built from `examples/ilgui.cpp` using the WIN32 subsystem — it has no console window.
+
+<Warning>
+  `ilgui` is a Windows-only tool. It uses Win32 API calls (`CreateWindow`, `RegisterClass`, `GetMessage`, etc.) that have no cross-platform equivalent. The CMake target is declared with the `WIN32` subsystem flag; building on any non-Windows host or without an MSVC toolchain will fail.
+</Warning>
+
+## Build target
+
+```cmake
+add_executable(ilgui WIN32 examples/ilgui.cpp)
+```
+
+The `WIN32` keyword suppresses the console window and sets the entry point to `WinMain` instead of `main`. Build with:
+
+```bash
+cmake --build build --config Release --target ilgui
+```
+
+## System requirements
+
+| Requirement | Detail |
+|-------------|--------|
+| OS | Windows 10 or Windows 11 (x64) |
+| Subsystem | WIN32 — no console window |
+| Entry point | `WinMain` |
+| Dependencies | `user32.lib` (linked implicitly via Windows headers) |
+
+## Window layout
+
+The main window is registered under the class name `IronLockGUIClass` and created with the title **IronLock GUI v1.2**. Its client area is 420 × 280 pixels. All child controls are created during `WM_CREATE` processing:
+
+<AccordionGroup>
+  <Accordion title="Section header label">
+    A `STATIC` control at position (10, 10) displays the text `IronLock Configuration` as a section header. It is read-only and purely informational.
+  </Accordion>
+  <Accordion title="Profile label">
+    A `STATIC` control at position (20, 40) displays `Profile (json/toml/yaml):` as the label for the profile path field.
+  </Accordion>
+  <Accordion title="Profile path edit field (ID 120)">
+    An `EDIT` control at position (180, 40) with a visible border. It is pre-populated with `profiles/safe-default.toml` on window creation. You can type or paste any profile path, or drag a profile file from Explorer onto the window to populate the field automatically (the window accepts dropped files via `WS_EX_ACCEPTFILES`).
+  </Accordion>
+  <Accordion title="Export Report checkbox (ID 130)">
+    A `BS_AUTOCHECKBOX` button at position (20, 75) labelled **Export Report**. It is checked by default (`BST_CHECKED` is set during `WM_CREATE`). When checked, a confirmation message indicates that report output is enabled; when unchecked, it shows `Report: disabled`.
+  </Accordion>
+  <Accordion title="PROTECT BINARY button (ID 201)">
+    A `BS_DEFPUSHBUTTON` at position (20, 170), 150 × 30 pixels. This is the primary action control. Clicking it reads the profile path from the edit field, sets the `IRONLOCK_PROFILE` environment variable, evaluates the **Export Report** checkbox state, and displays a confirmation dialog.
+  </Accordion>
+</AccordionGroup>
+
+## How it works
+
+When you click **PROTECT BINARY**, the `WM_COMMAND` handler fires for control ID `201`:
+
+```cpp
+case WM_COMMAND: {
+    if (LOWORD(wParam) == 201) {
+        char profilePath[260] = {0};
+        GetWindowTextA(g_ProfileEdit, profilePath, sizeof(profilePath));
+        SetEnvironmentVariableA("IRONLOCK_PROFILE", profilePath);
+        const bool report = IsDlgButtonChecked(hwnd, 130) == BST_CHECKED;
+        std::string msg = std::string("Protection engine using profile:\n")
+                        + profilePath
+                        + (report ? "\nReport: enabled" : "\nReport: disabled");
+        MessageBoxA(hwnd, msg.c_str(), "IronLock", MB_OK);
+    }
+    break;
+}
+```
+
+The handler:
+
+1. Reads up to 260 characters from the profile edit field into a stack buffer.
+2. Writes the value to the `IRONLOCK_PROFILE` process environment variable via `SetEnvironmentVariableA`, so the protection engine and any child processes inherit the selected profile.
+3. Checks the state of the **Export Report** checkbox (ID 130).
+4. Displays a `MessageBoxA` confirmation dialog summarising the active profile path and report setting.
+
+## Integration with protection profiles
+
+The GUI does not invoke `ProtectEXE` directly — it configures the environment so that the IronLock SDK reads the correct profile when you subsequently launch the protection pipeline from within the same process or a child process. The profile field accepts any path in the formats supported by `ProfileConfig`: `.toml`, `.yaml`, or `.json`.
+
+<Tip>
+  The default value in the profile edit field is `profiles/safe-default.toml`. Change it to `profiles/release-hardened.toml` before clicking **PROTECT BINARY** to apply the full production hardening configuration. For a description of each built-in profile, see the [profiles reference](/configuration/profiles).
+</Tip>
+
+## Message loop
+
+The window runs a standard Win32 message loop until `WM_DESTROY` posts `WM_QUIT`:
+
+```cpp
+MSG msg = {};
+while (GetMessage(&msg, NULL, 0, 0)) {
+    TranslateMessage(&msg);
+    DispatchMessage(&msg);
+}
+```
+
+Unhandled messages are forwarded to `DefWindowProc`. Closing the window (or calling `PostQuitMessage(0)` from `WM_DESTROY`) exits the message loop and terminates the process cleanly.

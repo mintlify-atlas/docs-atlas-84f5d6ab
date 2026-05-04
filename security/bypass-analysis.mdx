@@ -1,0 +1,80 @@
+---
+title: "Bypass Analysis: IronLock Countermeasures Explained"
+description: "Technical breakdown of eight analyst bypass techniques — PEB patching, API hooking, VM spoofing, memory dumping — and the IronLock countermeasures that defeat each one."
+---
+
+Security researchers and software crackers apply a predictable set of techniques when attempting to neutralize protection layers: patch a flag in the Process Environment Block, hook a detection API, spoof virtualization artefacts, or intercept TLS traffic. IronLock is designed with each of these attack vectors in mind. The table below summarizes the full threat matrix, and the sections that follow explain the implementation detail behind each countermeasure.
+
+## Bypass technique matrix
+
+| Technique | Analyst method | IronLock countermeasure |
+|-----------|---------------|------------------------|
+| PEB patching | Setting `BeingDebugged` to `0` | Direct `NtQueryInformationProcess` via syscall |
+| API hooking | Hooking `IsDebuggerPresent` | Hell's Gate / Halo's Gate dynamic SSN resolution |
+| VM spoofing | Patching CPUID results | Multi-layered detection: I/O ports, drivers, registry, SMBIOS |
+| Single stepping | Hardware breakpoints | Periodic `Dr0`–`Dr7` register inspection via `GetThreadContext` |
+| String scanning | Searching for `"VirtualBox"` | XOR obfuscation and FNV-1a compile-time hashing |
+| Static analysis | Linear disassembly (IDA, Ghidra) | Opaque predicates and junk code insertion |
+| Memory dumping | Scylla / LordPE | PE header erasure and runtime `SizeOfImage`/`SizeOfCode` mangling |
+| MITM proxying | Installing a custom root CA | Manual enumeration of the ROOT certificate store |
+
+## Countermeasure details
+
+<AccordionGroup>
+  <Accordion title="PEB patching — direct NtQueryInformationProcess via syscall">
+    The most elementary anti-debug bypass patches `PEB.BeingDebugged` to `0` in the target process's memory. `IsDebuggerPresent` and similar wrappers read directly from the PEB, so they return `false` after the patch is applied.
+
+    IronLock does not use `IsDebuggerPresent` for this check. Instead, it invokes `NtQueryInformationProcess` with `ProcessDebugPort` (class `7`) directly through a raw syscall stub, bypassing the Win32 API layer entirely. Because the debug port is a kernel-side attribute that cannot be patched from user mode without a kernel driver, the PEB byte patch has no effect on this code path.
+  </Accordion>
+
+  <Accordion title="API hooking — Hell's Gate and Halo's Gate direct syscalls">
+    A common approach in user-mode analysis tooling is to overwrite the first bytes of exported functions such as `IsDebuggerPresent`, `NtQueryInformationProcess`, or `CheckRemoteDebuggerPresent` with a `JMP` to a hook handler. When IronLock calls these functions through the normal import chain, the hook intercepts the call and returns a spoofed result.
+
+    IronLock resolves System Service Numbers (SSNs) at runtime using the Hell's Gate technique: it reads the syscall number directly from the in-memory copy of `ntdll.dll` by scanning for the `mov eax, <ssn>` prologue pattern. If the function prologue has been overwritten (detected by the absence of the expected byte sequence), it falls back to Halo's Gate, which locates an adjacent, un-hooked syscall stub and infers the correct SSN from its neighbouring entry. The resolved SSN is then executed via an inline `syscall` instruction, never passing through the hooked API surface.
+  </Accordion>
+
+  <Accordion title="VM spoofing — multi-layered detection">
+    Patching the results of `CPUID` (via a hypervisor or a user-mode `CPUID` hook) is insufficient against IronLock because VM detection does not rely on a single signal. IronLock uses four independent detection vectors that cannot all be spoofed simultaneously without kernel-level tooling:
+
+    1. **I/O port communication** — VMware exposes a backdoor I/O port at `0x5658` (`'VMXh'`). IronLock issues a port I/O instruction and checks for the magic reply.
+    2. **Driver presence** — Virtual machine guest drivers (e.g., `VBoxGuest`, `vmci`, `vmmouse`) appear in the device tree. IronLock enumerates device drivers and checks for their presence.
+    3. **Registry artifacts** — VMware and VirtualBox leave registry keys under `HKLM\SOFTWARE` and `HKLM\SYSTEM\CurrentControlSet\Services`. IronLock checks for these keys without relying on string scanning (strings are hashed at compile time — see the string scanning section).
+    4. **SMBIOS tables** — Hardware vendor strings (`VMware, Inc.`, `VirtualBox`) appear in SMBIOS firmware tables accessible via `GetSystemFirmwareTable`. IronLock reads these tables directly.
+
+    A spoofing layer would need to intercept all four vectors simultaneously to evade detection.
+  </Accordion>
+
+  <Accordion title="Single stepping — Dr0–Dr7 register inspection">
+    Hardware breakpoints are set by writing addresses into debug registers `Dr0`–`Dr3` and configuring the `DR7` control register. Debuggers use these registers for precise execution control without modifying the target code.
+
+    IronLock periodically calls `GetThreadContext` on its own thread and inspects the `Dr0`, `Dr1`, `Dr2`, `Dr3`, and `Dr7` fields of the returned `CONTEXT` structure. Any non-zero value in `Dr0`–`Dr3` or an enabled breakpoint condition in `Dr7` triggers a detection event. The checks are distributed at multiple points in the protection logic so that a breakpoint placed on one check can be detected by a subsequent check.
+  </Accordion>
+
+  <Accordion title="String scanning — XOR obfuscation and FNV-1a hashing">
+    Tools such as `strings.exe`, `FLOSS`, and the IDA string scanner search protected binaries for plaintext strings like `"VirtualBox"`, `"VMware"`, or `"x64dbg"`. Finding these strings reveals detection logic and lets an analyst identify exactly what is being checked.
+
+    IronLock does not store sensitive detection strings as plaintext. All such strings are either XOR-obfuscated with a per-build key (decoded at runtime immediately before use and re-encoded after) or replaced entirely with their FNV-1a hash values at compile time. Comparisons are performed hash-to-hash, so the original string never appears in the binary's `.rdata` or data sections.
+  </Accordion>
+
+  <Accordion title="Static analysis — opaque predicates and junk code">
+    Linear disassemblers such as IDA Pro and Ghidra reconstruct control flow by following the instruction stream sequentially. When they encounter patterns that violate their assumptions about code structure, they mis-disassemble subsequent instructions or fail to identify function boundaries correctly.
+
+    IronLock inserts opaque predicates — conditional branches whose outcome is always the same at runtime but cannot be determined statically — into the instruction stream. It also injects junk byte sequences that are never executed but cause disassemblers to lose synchronisation with the true instruction boundaries. The result is that a linear disassembly of IronLock-protected code produces a misleading control flow graph.
+  </Accordion>
+
+  <Accordion title="Memory dumping — PE header erasure and runtime mangling">
+    Tools like Scylla and LordPE dump a process's memory image by reading the PE header at the module base address, walking the section table, and writing out the in-memory pages. The correctness of the dump depends on the PE header being intact and the `SizeOfImage` / `SizeOfCode` fields being accurate.
+
+    IronLock erases the PE header of the protected module from memory after it has been loaded (the OS loader no longer needs it). It also overwrites `SizeOfImage` and `SizeOfCode` in the in-memory optional header with incorrect values at runtime. Dump tools that rely on these fields reconstruct a broken or incomplete image that cannot be re-analysed directly.
+  </Accordion>
+
+  <Accordion title="MITM proxying — root certificate store enumeration">
+    Intercepting TLS traffic from a protected application requires installing a proxy's root certificate authority (e.g., Fiddler's `DO_NOT_TRUST_FiddlerRoot`, Charles Proxy's CA, or PortSwigger Burp Suite's `PortSwigger CA`) into the Windows ROOT certificate store. Once trusted, the proxy can present a forged certificate for any domain and perform a man-in-the-middle decryption.
+
+    IronLock does not rely solely on TLS certificate verification performed by the operating system. It manually enumerates all certificates in the ROOT store using `CertOpenSystemStore` and `CertEnumCertificatesInStore`, then checks each certificate's subject, issuer, and thumbprint against a list of known proxy CA identifiers (FNV-1a hashed). If a known proxy CA is present, MITM detection is triggered regardless of whether a proxy is actively intercepting traffic.
+  </Accordion>
+</AccordionGroup>
+
+<Warning>
+  This documentation describes IronLock's own internal countermeasures for the purpose of integration and audit. Understanding how these protections work is necessary for correct SDK usage and security review. Using this information to develop tools that circumvent software protections on applications you do not own is illegal in most jurisdictions under laws such as the DMCA (US), the Computer Misuse Act (UK), and equivalent statutes internationally.
+</Warning>

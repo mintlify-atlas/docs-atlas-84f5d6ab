@@ -1,133 +1,99 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
-icon: 'star'
+title: "IronLock: Production-Grade Anti-Crack Protection SDK"
+description: "IronLock is a Windows x86/x64 anti-crack SDK with direct syscalls, VM and sandbox detection, code virtualization, and memory integrity to harden software against reverse engineering."
 ---
 
-## Setting up
+IronLock is a production-grade anti-crack and anti-debugging protection SDK for Windows x86/x64 applications. It provides a modular, stealthy, and resilient layer of protection against modern analysis tools — from user-mode debugger detection using direct NT syscalls to a full custom bytecode virtual machine that shields critical logic from reverse engineering.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Integrate IronLock into your project and run your first protection check in minutes.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Installation" icon="hammer" href="/installation">
+    Build IronLock from source using CMake and MSVC on Windows 10/11.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Protection Modules" icon="shield" href="/modules/anti-debug">
+    Explore the full suite: anti-debug, anti-VM, sandbox, network, and integrity modules.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="API Reference" icon="code" href="/api/overview">
+    Complete C++ API reference with type signatures, parameters, and return values.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## What IronLock protects against
 
-Everything you need to create world-class documentation.
+IronLock defends against the full spectrum of software analysis and cracking techniques through layered, independent protection modules.
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
+<CardGroup cols={2}>
+  <Card title="Anti-Debugging" icon="bug" href="/modules/anti-debug">
+    23+ user-mode checks and 6 kernel-mode checks to detect debuggers like x64dbg, WinDbg, and OllyDbg.
   </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
+  <Card title="VM & Sandbox Detection" icon="server" href="/modules/anti-vm">
+    Detects VMware, VirtualBox, Hyper-V, QEMU, Xen, Wine, and Parallels using CPUID, I/O ports, drivers, and registry artifacts.
   </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
+  <Card title="Memory Integrity" icon="lock" href="/modules/memory-integrity">
+    Triple-redundant section hashing, PE header erasure, hook detection, and anti-dumping at runtime.
   </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
+  <Card title="Code Virtualization" icon="microchip" href="/modules/code-virtualization">
+    Stack-based custom bytecode VM with per-build randomized opcodes to hide sensitive logic from disassemblers.
   </Card>
-</Columns>
+  <Card title="Network Protection" icon="network-wired" href="/modules/network-protection">
+    Detects VPNs, MITM proxies (Fiddler, Charles, Burp Suite), and traffic interception tools.
+  </Card>
+  <Card title="Analysis Tool Detection" icon="magnifying-glass" href="/modules/tool-detection">
+    Scans for 40+ analysis tools by process name, window title, and loaded module — including Cheat Engine, IDA Pro, and Wireshark.
+  </Card>
+</CardGroup>
 
-## Make your content agent ready
+## Get started in three steps
 
-Make your docs work for humans and AI agents alike.
+<Steps>
+  <Step title="Build the SDK">
+    Clone the repository and build with CMake and MSVC. IronLock compiles to a static library (`IronLock.lib`) that you link into your application.
 
-<Columns cols={2}>
-  <Card
-    title="Prompt component"
-    icon="robot"
-    href="/agent-ready/prompt"
-  >
-    Embed shareable AI prompts readers can copy or open in Cursor.
-  </Card>
-  <Card
-    title="Visibility"
-    icon="eye"
-    href="/agent-ready/visibility"
-  >
-    Show different content to humans and agents reading your docs.
-  </Card>
-  <Card
-    title="Contextual menu"
-    icon="bolt"
-    href="/agent-ready/contextual"
-  >
-    Give readers one-click access to Claude, ChatGPT, Cursor, and more.
-  </Card>
-  <Card
-    title="AI coding tools"
-    icon="wand-magic-sparkles"
-    href="/ai-tools/claude-code"
-  >
-    Set up Claude Code, Cursor, or Windsurf with Mintlify's skill.
-  </Card>
-</Columns>
+    ```bash
+    cmake -B build -G "Visual Studio 17 2022" -A x64
+    cmake --build build --config Release
+    ```
+  </Step>
+  <Step title="Initialize protection">
+    Call `IronLock::ProtectionInit()` at your application entry point to resolve syscalls, load your protection profile, and activate the VM runtime.
 
-## Need inspiration?
+    ```cpp
+    #include "IronLock/ProtectionSDK.h"
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+    int main() {
+        if (!IronLock::ProtectionInit()) {
+            return 1; // SDK initialization failed
+        }
+        // Your application logic here
+    }
+    ```
+  </Step>
+  <Step title="Run environment checks">
+    Use `IsEnvironmentSafe()` for aggregate threat evaluation, or call individual module APIs for granular control.
+
+    ```cpp
+    if (!IronLock::IsEnvironmentSafe()) {
+        // Environment is hostile — SDK handles the response automatically
+        return 1;
+    }
+    ```
+  </Step>
+</Steps>
+
+## Protection profiles
+
+IronLock uses profile files (TOML, YAML, or JSON) to configure which modules are active, the aggressiveness level, and the response policy. Set the `IRONLOCK_PROFILE` environment variable to load a custom profile at runtime.
+
+<CardGroup cols={3}>
+  <Card title="Safe Default" icon="shield-halved" href="/configuration/profiles">
+    Enables anti-debug, integrity, sandbox, and tool detection at aggressiveness 35 with a balanced response policy.
+  </Card>
+  <Card title="Release Hardened" icon="shield" href="/configuration/profiles">
+    Full module activation at aggressiveness 60 with adaptive response policy for production releases.
+  </Card>
+  <Card title="QA Deterministic" icon="flask" href="/configuration/profiles">
+    Minimal modules in deterministic mode for predictable behavior in CI/CD test pipelines.
+  </Card>
+</CardGroup>

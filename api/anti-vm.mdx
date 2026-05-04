@@ -1,0 +1,105 @@
+---
+title: "AntiVM Namespace API: Virtual Machine Detection"
+description: "API reference for AntiVM::IsRunningInVM(): detects VMware, VirtualBox, Hyper-V, QEMU, Xen, Parallels, and Wine via CPUID, SMBIOS, registry, and driver enumeration."
+---
+
+The `IronLock::AntiVM` namespace exposes a single function that executes all virtual machine detection checks. It covers seven hypervisor families using a combination of CPU instruction probing, SMBIOS inspection, registry artifact scanning, and driver enumeration. The function is called internally by `IsEnvironmentSafe()` when the `anti_vm` module is enabled in the active profile.
+
+---
+
+## `IronLock::AntiVM::IsRunningInVM`
+
+```cpp
+IRONLOCK_API bool IsRunningInVM()
+```
+
+Runs all virtual machine detection checks by calling `Modules::AntiVM::RunAllVMChecks()`. If any check fires, the function logs the detection via `Core::Audit::Log("Execution in Virtual Machine Detected")` and returns `true`.
+
+### Parameters
+
+This function takes no parameters.
+
+### Return value
+
+<ResponseField name="return" type="bool" required>
+  `true` if any virtual machine or hypervisor fingerprint was detected. `false` if all checks passed and no virtualization indicators were found.
+</ResponseField>
+
+---
+
+## Internal checks
+
+`Modules::AntiVM::RunAllVMChecks()` aggregates the following individual detection functions from `VMDetect.h`:
+
+<AccordionGroup>
+  <Accordion title="CPU-level checks">
+    **`CheckCPUID()`** — executes the `CPUID` instruction with leaf `0x1` and inspects the hypervisor present bit (ECX bit 31). If the bit is set, the CPU is reporting that it is running under a hypervisor. Also queries leaf `0x40000000` to retrieve the hypervisor vendor string.
+
+    **`CheckHypervisorBit()`** — dedicated check of the hypervisor bit from `CPUID` leaf `0x1`, ECX bit 31. Returns `true` if any hypervisor is advertising its presence via this standard interface, which covers Hyper-V (`Microsoft Hv`), VMware, VirtualBox with VBox guest additions, and QEMU/KVM.
+  </Accordion>
+  <Accordion title="SMBIOS inspection">
+    **`CheckSMBIOS()`** — reads SMBIOS tables via `GetSystemFirmwareTable` and scans the vendor, product name, and version strings for known VM identifiers such as `"VMware"`, `"VirtualBox"`, `"QEMU"`, `"Microsoft Corporation"` (Hyper-V), `"Xen"`, and `"Parallels"`. SMBIOS data is set by the hypervisor and typically contains unambiguous strings.
+  </Accordion>
+  <Accordion title="Registry artifact checks">
+    **`CheckRegistryKeys()`** — queries known registry paths left by VM guest components. Checks include:
+    - `HKLM\SOFTWARE\VMware, Inc.\VMware Tools` (VMware Tools)
+    - `HKLM\SOFTWARE\Oracle\VirtualBox Guest Additions` (VirtualBox)
+    - `HKLM\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters` (Hyper-V)
+    - Parallels Tools installation keys
+  </Accordion>
+  <Accordion title="Driver and device checks">
+    **`CheckDrivers()`** — enumerates loaded kernel drivers and device names looking for VM-specific entries including `VBoxGuest`, `VBoxMouse`, `VBoxSF`, `vmhgfs`, `vmci`, `vmmouse`, `vmrawdsk`, `vmusbmouse`, and `xenvbd` (Xen paravirtual block device).
+  </Accordion>
+  <Accordion title="VMware-specific checks">
+    **`CheckVMwareBackdoor()`** — executes the VMware I/O port backdoor command (`IN` instruction to port `0x5658` with magic value `0x564D5868`) in a structured exception handler. Success (no exception, correct return value) confirms a VMware host. Also checks MAC address OUI prefixes known to VMware (`00:0C:29`, `00:50:56`, `00:05:69`).
+  </Accordion>
+  <Accordion title="VirtualBox-specific checks">
+    **`CheckVBoxArtifacts()`** — looks for the VirtualBox guest addition device `\\.\VBoxGuest`, checks for `VBoxHook.dll` in the loaded module list, and scans for the `VBoxService.exe` and `VBoxTray.exe` process names.
+  </Accordion>
+  <Accordion title="Hyper-V-specific checks">
+    **`CheckHyperV()`** — queries `CPUID` leaf `0x40000000` and checks for the Hyper-V hypervisor vendor string `"Microsoft Hv"`. Also checks for the `vmbus` driver and Hyper-V integration services registry keys.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Covered hypervisors
+
+| Hypervisor | Detection methods used |
+|---|---|
+| VMware | I/O port backdoor, MAC OUI, SMBIOS strings, registry keys, CPUID |
+| VirtualBox | `VBoxGuest` device, loaded modules, process names, registry keys, CPUID |
+| Hyper-V | `Microsoft Hv` CPUID leaf, `vmbus` driver, integration services registry |
+| QEMU / KVM | CPUID hypervisor bit, SMBIOS `"QEMU"` string, `qemu-ga` process |
+| Xen | `xenvbd` driver, SMBIOS `"Xen"` string, CPUID leaf |
+| Parallels | SMBIOS strings, Parallels Tools registry keys |
+| Wine | `HKLM\SOFTWARE\Wine` registry key, `ntdll!wine_get_version` export presence |
+
+---
+
+## Usage example
+
+```cpp
+#include "IronLock/ProtectionSDK.h"
+#include <cstdio>
+
+int main() {
+    if (!IronLock::ProtectionInit()) {
+        return 1;
+    }
+
+    if (IronLock::AntiVM::IsRunningInVM()) {
+        std::fprintf(stderr, "Virtual machine environment detected.\n");
+        // Apply policy: refuse to run, degrade gracefully, or let
+        // IsEnvironmentSafe() handle the tiered response.
+        return 1;
+    }
+
+    // Proceed with normal application logic.
+    return 0;
+}
+```
+
+<Tip>
+When using `IsEnvironmentSafe()`, `IsRunningInVM()` is called automatically when `"anti_vm"` is in `enabledModules`. The evidence entry for `anti_vm` carries a score of `0.65` and a confidence of `0.75`, reflecting that VM use alone is not a definitive attack indicator — it is weighted alongside other evidence when the policy engine computes the overall risk score.
+</Tip>

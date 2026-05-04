@@ -1,0 +1,189 @@
+---
+title: "Testing IronLock: QA Framework and Release Criteria"
+description: "A complete guide to IronLock's QA runner, static validation checks, scenario matrix, detection metrics, and the six mandatory release pass criteria."
+---
+
+IronLock's quality assurance process is driven by a single Python runner — `tests/qa/run_qa.py` — that orchestrates static binary validation, scenario matrix execution, and detection quality metrics into a unified gate that blocks releases unless all criteria are satisfied. Because IronLock targets Windows 10/11, runtime behavioral validation must run on physical or virtual Windows hosts, while the static validation and metric computation steps can execute in CI on Linux.
+
+## QA workflow
+
+<Steps>
+  <Step title="Install dependencies">
+    Install the QA runner's Python dependencies before executing:
+
+    ```bash
+    pip install -r tests/qa/requirements.txt
+    ```
+  </Step>
+
+  <Step title="Run the QA framework">
+    Invoke the runner with the commit SHA being validated. This is the mandatory entry point for release gating:
+
+    ```bash
+    python tests/qa/run_qa.py --commit <git-sha>
+    ```
+
+    The runner accepts additional flags to override defaults:
+
+    | Flag | Default | Purpose |
+    |------|---------|---------|
+    | `--binary-dir` | `tests/fixtures/protected_bin` | Path to protected binary manifests |
+    | `--matrix` | `tests/qa/scenario_matrix.yaml` | Path to scenario matrix YAML |
+    | `--results` | `tests/fixtures/scenario_results.json` | Runtime scenario capture results |
+    | `--detections` | `tests/fixtures/detections.json` | TP/TN/FP/FN detection counts |
+    | `--performance` | `tests/fixtures/performance.json` | Protected and baseline runtimes |
+    | `--budget-ms` | `75` | Runtime overhead budget in milliseconds |
+    | `--artifacts-dir` | `artifacts/qa` | Output directory for CI artifacts |
+  </Step>
+
+  <Step title="Inspect the CI artifacts">
+    The runner writes three JSON artifacts to `artifacts/qa/`:
+
+    <CardGroup cols={3}>
+      <Card title="qa_report.json" icon="file-text">
+        Full report containing static validation results, scenario matrix outcomes, and computed metrics.
+      </Card>
+      <Card title="qa_summary.json" icon="circle-check">
+        Single gate result: `{"pass": true}` or `{"pass": false}`. This is the release blocker.
+      </Card>
+      <Card title="qa_trends.json" icon="chart-line">
+        Append-only trend history keyed by commit SHA, tracking FP rate, FN rate, and overhead across commits.
+      </Card>
+    </CardGroup>
+  </Step>
+
+  <Step title="Verify static validation">
+    The runner reads binary manifests from `tests/fixtures/protected_bin/` and validates the following:
+
+    - PE sections list (from `sections.json`) contains both `.text` and `.rdata`
+    - Metadata (from `metadata.json`) contains all three required keys: `build_id`, `opcode_map_version`, and `integrity_marker`
+    - Opcode map (`opcode_map.json`) is non-empty
+    - Integrity markers (`integrity_markers.json`) has a non-empty `markers` list
+
+    Any missing field or section causes a static validation failure and records an error string in `qa_report.json`.
+  </Step>
+
+  <Step title="Execute the scenario matrix">
+    Scenario expectations are declared in `tests/qa/scenario_matrix.yaml`. The runner loads this file and compares each expected boolean against the corresponding entry in `tests/fixtures/scenario_results.json`.
+
+    The six scenarios defined in the matrix are:
+
+    | Scenario ID | Tags | Key expectation |
+    |-------------|------|-----------------|
+    | `clean-host` | `baseline` | All detections `false` |
+    | `debugger-x64dbg` | `debugger` | `debugger_detected: true` |
+    | `vm-virtualbox` | `vm, sandbox` | `vm_detected: true` |
+    | `vm-vmware` | `vm, sandbox` | `vm_detected: true` |
+    | `sandbox-anyrun` | `sandbox` | `sandbox_detected: true` |
+    | `mitm-fiddler` | `network, mitm` | `mitm_detected: true` |
+
+    Any assertion mismatch is recorded in `failed_assertions` within `qa_report.json`. The matrix passes only when `failed_assertions` is empty.
+  </Step>
+
+  <Step title="Check detection quality metrics">
+    The runner computes four metrics from `tests/fixtures/detections.json` (TP/TN/FP/FN counts) and `tests/fixtures/performance.json` (runtime measurements):
+
+    - **False-positive rate (FPR):** `fp / (tp + tn + fp + fn)`
+    - **False-negative rate (FNR):** `fn / (tp + tn + fp + fn)`
+    - **Accuracy:** `(tp + tn) / (tp + tn + fp + fn)`
+    - **Overhead (ms):** `protected_runtime_ms − baseline_runtime_ms`
+
+    The overhead is compared against `--budget-ms` (default `75`). `budget_pass` is `true` only when `overhead_ms <= budget_ms`.
+  </Step>
+
+  <Step title="Confirm all release pass criteria">
+    Review the checklist in the section below. A release must not proceed until every criterion is satisfied.
+  </Step>
+</Steps>
+
+## Release pass criteria
+
+A release **must not** proceed unless all six of the following are simultaneously true:
+
+<AccordionGroup>
+  <Accordion title="1. qa_summary.json has pass: true">
+    `artifacts/qa/qa_summary.json` must contain `{"pass": true}`. This field is the logical AND of the static validation pass, the scenario matrix pass, and the budget pass. A `false` value from any sub-check sets the summary to `false`.
+  </Accordion>
+
+  <Accordion title="2. Static validation passes with zero errors">
+    `qa_report.json` → `static_validation.errors` must be an empty list. Validation checks that `.text` and `.rdata` sections are present, that `build_id`, `opcode_map_version`, and `integrity_marker` exist in metadata, that the opcode map is non-empty, and that integrity markers are present.
+  </Accordion>
+
+  <Accordion title="3. Scenario matrix has zero failed assertions">
+    `qa_report.json` → `scenario_matrix.failed_assertions` must be an empty list. All six scenario classes (clean host, debugger present, VirtualBox, VMware, any.run sandbox, Fiddler MITM) must produce results matching the expected booleans in `tests/qa/scenario_matrix.yaml`.
+  </Accordion>
+
+  <Accordion title="4. Performance overhead within declared budget">
+    `qa_report.json` → `metrics.budget_pass` must be `true`, meaning `overhead_ms <= budget_ms`. The default budget is 75 ms and can be raised with `--budget-ms` if justified.
+  </Accordion>
+
+  <Accordion title="5. FPR ≤ 3% and FNR ≤ 2%">
+    `qa_report.json` → `metrics.false_positive_rate` must be at most `0.03` and `metrics.false_negative_rate` must be at most `0.02` on the release candidate dataset. Note that the summary gate in `qa_summary.json` does not currently enforce these thresholds automatically — they must be checked manually from `qa_report.json`.
+  </Accordion>
+
+  <Accordion title="6. QA artifacts attached to the release CI run">
+    All three files — `qa_report.json`, `qa_summary.json`, and `qa_trends.json` — must be uploaded and archived as a CI artifact bundle on the release run. The GitHub Actions workflow uploads them under the artifact name `qa-artifacts`.
+  </Accordion>
+</AccordionGroup>
+
+## GitHub Actions CI
+
+The `.github/workflows/qa.yml` workflow runs automatically on every push and every pull request, using Python 3.11 on `ubuntu-latest`:
+
+```yaml
+name: QA Validation
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  qa:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install deps
+        run: pip install -r tests/qa/requirements.txt
+      - name: Run QA framework
+        run: |
+          python tests/qa/run_qa.py --commit "${{ github.sha }}"
+      - name: Upload QA artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-artifacts
+          path: artifacts/qa/
+```
+
+<Note>
+  The workflow runs static checks and metric computation on Linux. Behavioral scenario results in `tests/fixtures/scenario_results.json` must be produced separately on Windows test beds and committed or injected into CI before the runner executes.
+</Note>
+
+## CI profile: qa-deterministic
+
+For CI runs, use the `profiles/qa-deterministic.json` profile. Setting `mode` to `deterministic` makes protection responses predictable across identical inputs, which is required for reliable scenario matrix assertion comparison:
+
+```json
+{
+  "schema_version": 2,
+  "enabled_modules": ["anti_debug", "integrity", "sandbox"],
+  "aggressiveness": 20,
+  "response_policy": "balanced",
+  "virtualization_scope": "sensitive",
+  "mode": "deterministic"
+}
+```
+
+<Tip>
+  The `aggressiveness` value of `20` reflects a conservative setting appropriate for CI. Raising it in non-deterministic mode during manual testing on physical hardware can expose additional edge-case detections before a release.
+</Tip>
+
+## Legacy manual verification
+
+Beyond the automated QA runner, the following manual checks are recommended before releasing:
+
+- Open the compiled binary in **IDA Pro** and confirm that sensitive strings are encrypted or FNV-1a hashed — they must not appear as plaintext in the string table.
+- Validate that critical NT calls (such as `NtQueryInformationProcess`) are resolved via the direct syscall path rather than through the standard API import chain.
+- Cross-check anti-debug and anti-VM module responses on both a physical Windows host and at least one virtualized test bed to confirm parity with scenario matrix expectations.

@@ -1,0 +1,225 @@
+---
+title: "Building IronLock from Source with CMake and MSVC"
+description: "System requirements, CMake build commands, produced binaries, linking IronLock into your project, and profile file configuration for all three bundled profiles."
+---
+
+IronLock is distributed as source and must be compiled with MSVC. The build system uses CMake 3.15+ with the `ASM_MASM` language enabled for `src/asm/DirectSyscall.asm`, which contains the low-level `syscall` stubs assembled by `ml64.exe`. This page covers everything you need to build the SDK and consume it from your own CMake project.
+
+<Warning>
+MSVC is mandatory. The `CMakeLists.txt` calls `message(FATAL_ERROR ...)` when `MSVC` is not set, so the configure step will immediately fail if you attempt to use GCC, Clang, MinGW, or any other compiler toolchain.
+</Warning>
+
+## System requirements
+
+| Requirement | Minimum |
+|-------------|---------|
+| OS | Windows 10 or Windows 11 (x64) |
+| Compiler | MSVC — Visual Studio 2019 (v142) or Visual Studio 2022 (v143) |
+| CMake | 3.15 |
+| MASM | `ml64.exe`, included in every MSVC installation |
+| C++ standard | C++17 (`CMAKE_CXX_STANDARD 17`) |
+
+MASM support is declared in the top-level `CMakeLists.txt` via `LANGUAGES C CXX ASM_MASM`. CMake automatically invokes `ml64.exe` for `.asm` source files when this language is enabled; no manual configuration is required.
+
+## Build steps
+
+### 1. Configure
+
+Open a **Developer Command Prompt for VS 2022** (or VS 2019) so that `cmake` and `cl.exe` are on `PATH`, then run:
+
+```bash
+cmake -B build -G "Visual Studio 17 2022" -A x64
+```
+
+For Visual Studio 2019 use `"Visual Studio 16 2019"`. The `-A x64` flag ensures a 64-bit target; IronLock supports both x86 and x64 but the recommended and tested target is x64.
+
+### 2. Build
+
+```bash
+cmake --build build --config Release
+```
+
+Pass `--config Debug` instead for a debug build. All output lands in `build\Release\` (or `build\Debug\`).
+
+## Produced binaries
+
+The `CMakeLists.txt` defines the following targets:
+
+| Target | Type | Description |
+|--------|------|-------------|
+| `IronLock` | Static library (`IronLock.lib`) | The SDK itself. Link this into your application. |
+| `ironlock-cl` | Executable | MSVC `cl.exe` wrapper that applies IronLock protection automatically during compilation. |
+| `iltranspiler` | Executable | Source-to-bytecode transpiler that converts selected C++ functions into VM bytecode. |
+| `ilprotect-cli` | Executable | Command-line tool for post-build binary hardening. |
+| `ilgui` | Win32 executable | GUI frontend with feature selection and drag-and-drop binary hardening. |
+| `IronLockDemo` | Executable | Full demo application that exercises every public API function (`examples/main.cpp`). |
+| `IronLockLoader` | Executable | Loader harness for testing protected binaries (`examples/loader/loader.cpp`). |
+
+Only `IronLock.lib` is needed for SDK integration. The tooling executables are optional.
+
+## CMakeLists.txt structure
+
+For reference, the complete source layout as defined in the project's `CMakeLists.txt`:
+
+```cmake
+cmake_minimum_required(VERSION 3.15)
+project(IronLock VERSION 1.0.0 LANGUAGES C CXX ASM_MASM)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+if(NOT MSVC)
+    message(FATAL_ERROR "This project requires MSVC on Windows.")
+endif()
+
+include_directories(include)
+include_directories(src)
+
+# Core Foundation
+set(CORE_SOURCES
+    src/core/Crypto.cpp
+    src/core/Syscalls.cpp
+    src/core/Resolver.cpp
+    src/core/Utils.cpp
+    src/core/Response.cpp
+    src/core/Audit.cpp
+    src/core/Randomizer.cpp
+    src/core/PolicyEngine.cpp
+    src/core/ProfileConfig.cpp
+)
+
+# Module sources (anti_debug, anti_vm, sandbox, tools, memory, network,
+# obfuscation, vm) and assembly stub
+set(ASM_SOURCES
+    src/asm/DirectSyscall.asm
+)
+
+# Static library
+add_library(IronLock STATIC ${SDK_SOURCES})
+
+# Tooling executables
+add_executable(ironlock-cl compiler/main.cpp)
+target_link_libraries(ironlock-cl PRIVATE IronLock)
+
+add_executable(iltranspiler examples/iltranspiler.cpp)
+add_executable(ilprotect-cli examples/ilprotect_cli.cpp)
+add_executable(ilgui WIN32 examples/ilgui.cpp)
+
+# Demo and loader
+add_executable(IronLockDemo examples/main.cpp)
+target_link_libraries(IronLockDemo IronLock)
+
+add_executable(IronLockLoader examples/loader/loader.cpp)
+target_link_libraries(IronLockLoader PRIVATE IronLock)
+```
+
+## Linking into your own CMake project
+
+The recommended approach is `add_subdirectory`. Place the CrackProtect repository (or a copy) somewhere relative to your project, then reference it:
+
+```cmake
+cmake_minimum_required(VERSION 3.15)
+project(MyApp LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# Bring in the IronLock SDK
+add_subdirectory(vendor/CrackProtect)
+
+add_executable(MyApp src/main.cpp)
+target_link_libraries(MyApp PRIVATE IronLock)
+```
+
+The SDK's own `CMakeLists.txt` calls `include_directories(include)`, which propagates `include/` to all targets in the same CMake invocation. Your source files can therefore include the public header directly:
+
+```cpp
+#include "IronLock/ProtectionSDK.h"
+```
+
+If you prefer to consume a pre-built `IronLock.lib` without using `add_subdirectory`, add the include path manually:
+
+```cmake
+target_include_directories(MyApp PRIVATE path/to/CrackProtect/include)
+target_link_libraries(MyApp PRIVATE path/to/CrackProtect/build/Release/IronLock.lib)
+```
+
+## Profile file setup
+
+`ProtectionInit()` reads the `IRONLOCK_PROFILE` environment variable at startup and passes the path to `Core::ProfileLoader::LoadFromPath()`. Three profiles are included in the `profiles/` directory:
+
+<Tabs>
+  <Tab title="safe-default.toml">
+
+Suitable for development builds and CI pipelines that run on real hardware. Enables four modules at a moderate aggressiveness level and leaves VM and network checks disabled.
+
+```toml
+schema_version = 2
+enabled_modules = ["anti_debug", "integrity", "sandbox", "analysis_tools"]
+aggressiveness = 35
+response_policy = "balanced"
+virtualization_scope = "sensitive"
+mode = "default"
+```
+
+  </Tab>
+  <Tab title="release-hardened.yaml">
+
+Production-hardened configuration. Enables all six protection modules at aggressiveness 60 with an `adaptive` response policy that escalates the response tier based on accumulated evidence.
+
+```yaml
+schema_version: 2
+enabled_modules: [anti_debug, anti_vm, integrity, sandbox, network, analysis_tools]
+aggressiveness: 60
+response_policy: adaptive
+virtualization_scope: broad
+mode: hardened
+```
+
+  </Tab>
+  <Tab title="qa-deterministic.json">
+
+Designed for automated testing. Uses `deterministic` mode, which disables randomized check ordering and deferred/accelerated response logic to produce reproducible results across runs.
+
+```json
+{
+  "schema_version": 2,
+  "enabled_modules": ["anti_debug", "integrity", "sandbox"],
+  "aggressiveness": 20,
+  "response_policy": "balanced",
+  "virtualization_scope": "sensitive",
+  "mode": "deterministic"
+}
+```
+
+  </Tab>
+</Tabs>
+
+Set the environment variable before launching your application:
+
+<CodeGroup>
+
+```bat Command Prompt
+set IRONLOCK_PROFILE=C:\path\to\profiles\release-hardened.yaml
+MyApp.exe
+```
+
+```powershell PowerShell
+$env:IRONLOCK_PROFILE = "C:\path\to\profiles\release-hardened.yaml"
+.\MyApp.exe
+```
+
+</CodeGroup>
+
+If `IRONLOCK_PROFILE` is not set or the file cannot be parsed, `ProtectionInit()` falls back to `Core::ProfileConfig::SafeDefaults()` and logs `"Profile load failed; using safe defaults"` to the audit log. The fallback behavior matches `safe-default.toml`.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Step-by-step guide to initializing the SDK, registering a tripwire, and running your first environment check.
+  </Card>
+  <Card title="Introduction" icon="book" href="/introduction">
+    Architecture overview: Hell's Gate syscall resolution, PEB walking, the policy engine, and the tiered response system.
+  </Card>
+</CardGroup>

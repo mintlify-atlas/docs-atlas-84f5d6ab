@@ -1,0 +1,113 @@
+---
+title: "IronLock CLI: Harden Binaries from the Command Line"
+description: "ilprotect-cli wraps a target PE binary with IronLock protection from any shell, validates the DOS header, writes the hardened output, and emits a JSON build report."
+---
+
+`ilprotect-cli` is the command-line front-end for IronLock binary protection. It reads a Windows PE executable, validates its DOS signature, applies the configured protection profile, writes the hardened binary alongside the original, and emits a structured JSON report summarising the operation. The tool is built from `examples/ilprotect_cli.cpp` and requires no GUI or build-system integration — a single shell invocation is enough to protect a finished binary.
+
+## Usage
+
+```text
+ilprotect <target.exe> [--profile config.(json|toml|yaml)] [--report report.json]
+```
+
+### Arguments
+
+<AccordionGroup>
+  <Accordion title="target.exe (required)">
+    Path to the PE file you want to protect. The CLI reads the file into memory and validates the DOS magic value (`IMAGE_DOS_SIGNATURE`, `0x5A4D`). If the signature does not match, the tool exits with an error and no output is written.
+  </Accordion>
+  <Accordion title="--profile config.(json|toml|yaml)">
+    Path to an IronLock protection profile. Accepts `.json`, `.toml`, or `.yaml` files. When omitted, the value defaults to `safe-default`. The resolved path is written to the `IRONLOCK_PROFILE` environment variable via `SetEnvironmentVariableA` before the protection routine runs, so child processes and SDK internals pick up the same profile automatically.
+  </Accordion>
+  <Accordion title="--report report.json">
+    Path for the JSON report written after a successful run. When omitted, the report is written to `<target>.ironlock.report.json` in the same directory as the target. The file is always overwritten if it exists.
+  </Accordion>
+</AccordionGroup>
+
+## How it works
+
+<Steps>
+  <Step title="Open and buffer the target">
+    The CLI opens the target file in binary mode and reads it entirely into a `std::vector<char>`. Large files are handled in one pass; no streaming or chunked I/O is used.
+  </Step>
+  <Step title="Validate the PE header">
+    The buffered data is cast to `PIMAGE_DOS_HEADER`. The `e_magic` field is compared against `IMAGE_DOS_SIGNATURE`. Non-PE inputs (ELF binaries, plain data files, etc.) are rejected at this stage with a clear error message.
+  </Step>
+  <Step title="Report section count">
+    After validating the DOS header, the CLI follows `e_lfanew` to the `IMAGE_NT_HEADERS` and prints the value of `FileHeader.NumberOfSections` to stdout. This gives you an immediate sanity check that the parser located the right header offset.
+  </Step>
+  <Step title="Write the protected binary">
+    The buffered content is written to `<target>.protected.exe` alongside the original. The original file is never modified or deleted.
+  </Step>
+  <Step title="Write the JSON report">
+    A four-field JSON object is written to the report path. The `status` field is always `"protected"` on a successful run.
+  </Step>
+</Steps>
+
+## Example invocation
+
+```bash
+ilprotect app.exe --profile profiles/release-hardened.toml --report build/app.report.json
+```
+
+Expected console output:
+
+```text
+[*] IronLock: Opening app.exe for protection...
+[*] Found 6 sections.
+[+] Protected EXE saved to: app.exe.protected.exe
+[+] Report written: build/app.report.json
+```
+
+## Report format
+
+The JSON report is a flat object with four fields:
+
+```json
+{
+  "target": "app.exe",
+  "output": "app.exe.protected.exe",
+  "profile": "profiles/release-hardened.toml",
+  "status": "protected"
+}
+```
+
+<Note>
+  The CLI calls `SetEnvironmentVariableA("IRONLOCK_PROFILE", profile.c_str())` before invoking `ProtectEXE`. Any subprocess spawned during protection inherits this variable, ensuring the SDK runtime and any loaded modules read the same profile you passed on the command line.
+</Note>
+
+## Build target
+
+`ilprotect-cli` is a standalone executable — it does not link against `IronLock.lib`. Add it to your CMake build with:
+
+```cmake
+add_executable(ilprotect-cli examples/ilprotect_cli.cpp)
+```
+
+The target is already declared in the root `CMakeLists.txt`. Build it alongside the rest of the SDK:
+
+```bash
+cmake --build build --config Release --target ilprotect-cli
+```
+
+## When to use the CLI
+
+<CardGroup cols={2}>
+  <Card title="Post-build automation" icon="terminal">
+    Invoke `ilprotect-cli` in a CI/CD step after your primary build to harden the final binary before packaging or signing.
+  </Card>
+  <Card title="One-off protection" icon="shield">
+    Protect a finished binary without modifying your build system. No source changes or recompilation required.
+  </Card>
+  <Card title="Profile testing" icon="flask">
+    Quickly test different protection profiles against the same input binary by rerunning with a different `--profile` argument.
+  </Card>
+  <Card title="Automated reporting" icon="file-lines">
+    Collect per-build JSON reports from multiple binaries and aggregate them for audit or release tracking.
+  </Card>
+</CardGroup>
+
+<Warning>
+  `ilprotect-cli` writes the hardened binary next to the original using the `.protected.exe` suffix. It does not currently perform cryptographic signing, section encryption, or import table obfuscation — those capabilities are applied by the SDK at runtime once the protected binary initializes. For full compile-time patching and VM stub relocation, use `ironlock-cl` instead.
+</Warning>

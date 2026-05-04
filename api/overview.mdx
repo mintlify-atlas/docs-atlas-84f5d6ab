@@ -1,0 +1,147 @@
+---
+title: "IronLock C++ API Reference Overview"
+description: "Complete reference for the IronLock public API: namespaces, IRONLOCK_API macro, all function signatures, TripwireCallback, and recommended call order."
+---
+
+The IronLock public API is declared entirely in a single header, `include/IronLock/ProtectionSDK.h`. Every symbol the SDK exposes lives inside the `IronLock` namespace, with module-specific functions grouped into sub-namespaces. You include one header, call `ProtectionInit()` first, and then use individual checks or the aggregate `IsEnvironmentSafe()` to evaluate the runtime environment.
+
+## The public header
+
+```cpp
+#include "IronLock/ProtectionSDK.h"
+```
+
+This header pulls in `<windows.h>` and `<cstdint>`. It defines the `IRONLOCK_API` visibility macro and declares all public functions. You do not need to include any other IronLock header in application code.
+
+## `IRONLOCK_API` macro
+
+```cpp
+#ifdef IRONLOCK_EXPORTS
+#define IRONLOCK_API __declspec(dllexport)
+#else
+#define IRONLOCK_API
+#endif
+```
+
+When building the SDK itself with `IRONLOCK_EXPORTS` defined, symbols are exported from the DLL. In consuming projects the macro expands to nothing, so the declarations work for both static and dynamic linking.
+
+## Namespace structure
+
+| Namespace | Purpose |
+|-----------|---------|
+| `IronLock` | Root namespace. Holds `ProtectionInit`, `IsEnvironmentSafe`, `RegisterTripwire`, and the `TripwireCallback` typedef. |
+| `IronLock::AntiDebug` | User-mode and kernel-mode debugger detection. |
+| `IronLock::AntiVM` | Virtual machine fingerprint detection. |
+| `IronLock::Sandbox` | Sandbox artifact detection. |
+| `IronLock::Network` | Network interception and VPN detection. |
+| `IronLock::Integrity` | PE section integrity and API hook detection. |
+
+## Complete public function listing
+
+The following signatures are reproduced verbatim from `ProtectionSDK.h`.
+
+```cpp
+namespace IronLock {
+
+// Lifecycle
+IRONLOCK_API bool ProtectionInit();
+IRONLOCK_API void RegisterTripwire(TripwireCallback callback);
+
+// Aggregate check
+IRONLOCK_API bool IsEnvironmentSafe();
+
+// Debugger detection
+namespace AntiDebug {
+    IRONLOCK_API bool IsDebuggerPresent();
+    IRONLOCK_API bool CheckKernelDebugger();
+}
+
+// Virtual machine detection
+namespace AntiVM {
+    IRONLOCK_API bool IsRunningInVM();
+}
+
+// Sandbox detection
+namespace Sandbox {
+    IRONLOCK_API bool IsRunningInSandbox();
+}
+
+// Network safety
+namespace Network {
+    IRONLOCK_API bool IsNetworkSafe();
+    IRONLOCK_API bool IsVpnActive();
+}
+
+// Memory and code integrity
+namespace Integrity {
+    IRONLOCK_API bool CheckSelfIntegrity();
+}
+
+} // namespace IronLock
+```
+
+## `TripwireCallback` typedef
+
+```cpp
+typedef void (*TripwireCallback)(int reason);
+```
+
+`TripwireCallback` is a function pointer type for the threat notification callback registered via `RegisterTripwire()`. The `reason` argument receives the integer value of the `Core::ResponseTier` enum that triggered the response.
+
+| `reason` value | `ResponseTier` | Meaning |
+|----------------|----------------|---------|
+| `0` | `NONE` | No threat — callback is not invoked at this tier. |
+| `1` | `MONITOR` | Environment is suspicious but execution continues — callback is not invoked. |
+| `2` | `SUSPICIOUS` | Confirmed threat; misdirection response active. |
+| `3` | `HOSTILE` | Confirmed threat; hard termination response active. |
+
+<Note>
+The callback is invoked only when `IsEnvironmentSafe()` triggers a response — that is, only for `SUSPICIOUS` and `HOSTILE` tiers. Tiers `NONE` and `MONITOR` result in `IsEnvironmentSafe()` returning `true` without invoking the callback.
+</Note>
+
+## Required call order
+
+`ProtectionInit()` must complete successfully before any other IronLock function is called. It resolves syscall numbers via Hell's Gate / Halo's Gate, loads the optional profile, initializes the VM runtime, and configures the policy engine. Calling module-specific functions before initialization produces undefined behavior.
+
+```cpp
+if (!IronLock::ProtectionInit()) {
+    // Syscall resolution failed — abort or handle gracefully.
+    return 1;
+}
+
+// Optional: register a tripwire before the first safety check.
+IronLock::RegisterTripwire([](int reason) {
+    // reason == 2 (SUSPICIOUS) or 3 (HOSTILE)
+});
+
+// Run the aggregate check.
+if (!IronLock::IsEnvironmentSafe()) {
+    // Environment is hostile; IronLock has already triggered a response.
+}
+```
+
+## API reference pages
+
+<CardGroup cols={2}>
+  <Card title="Initialization" icon="power-off" href="/api/initialization">
+    `ProtectionInit()` and `RegisterTripwire()` — SDK lifecycle and callback registration.
+  </Card>
+  <Card title="Environment check" icon="shield-check" href="/api/environment-check">
+    `IsEnvironmentSafe()` — aggregate multi-module threat evaluation and policy dispatch.
+  </Card>
+  <Card title="AntiDebug" icon="bug" href="/api/anti-debug">
+    `IsDebuggerPresent()` and `CheckKernelDebugger()` — user-mode and kernel-mode detection.
+  </Card>
+  <Card title="AntiVM" icon="server" href="/api/anti-vm">
+    `IsRunningInVM()` — virtual machine fingerprint detection across seven hypervisor families.
+  </Card>
+  <Card title="Sandbox" icon="box" href="/api/sandbox">
+    `IsRunningInSandbox()` — sandbox artifact and behavioral heuristic detection.
+  </Card>
+  <Card title="Network" icon="wifi" href="/api/network">
+    `IsNetworkSafe()` and `IsVpnActive()` — proxy, MITM, and VPN detection.
+  </Card>
+  <Card title="Integrity" icon="lock" href="/api/integrity">
+    `CheckSelfIntegrity()` — PE section hash verification and API hook detection.
+  </Card>
+</CardGroup>

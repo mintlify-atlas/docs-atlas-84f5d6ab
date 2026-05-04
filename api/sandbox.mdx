@@ -1,0 +1,85 @@
+---
+title: "Sandbox Namespace API: Sandbox Environment Detection"
+description: "API reference for Sandbox::IsRunningInSandbox(): detects automated analysis environments via username, uptime, mouse movement, disk space, and sleep acceleration checks."
+---
+
+The `IronLock::Sandbox` namespace exposes a single function that runs all sandbox detection heuristics. Sandboxes used by automated malware analysis systems (Cuckoo, Any.run, Joe Sandbox, Hybrid Analysis, and similar) typically exhibit a consistent set of behavioral and environmental characteristics — short uptime, absent mouse movement, minimal disk content, a small loaded module list, and accelerated sleep handling. `IsRunningInSandbox()` tests for all of these. The function is called internally by `IsEnvironmentSafe()` when the `sandbox` module is enabled in the active profile.
+
+---
+
+## `IronLock::Sandbox::IsRunningInSandbox`
+
+```cpp
+IRONLOCK_API bool IsRunningInSandbox()
+```
+
+Runs all sandbox detection checks by calling `Modules::Sandbox::RunAllSandboxChecks()`. If any check fires, the function logs the detection via `Core::Audit::Log("Execution in Sandbox Detected")` and returns `true`.
+
+### Parameters
+
+This function takes no parameters.
+
+### Return value
+
+<ResponseField name="return" type="bool" required>
+  `true` if any sandbox artifact or behavioral indicator was detected. `false` if all checks passed and the environment appears to be a real user machine.
+</ResponseField>
+
+---
+
+## Internal checks
+
+`Modules::Sandbox::RunAllSandboxChecks()` aggregates the following individual detection functions from `SandboxDetect.h`:
+
+<AccordionGroup>
+  <Accordion title="Identity checks">
+    **`CheckUsername()`** — compares the current user account name against a list of known sandbox usernames commonly used by automated analysis systems, including `"sandbox"`, `"malware"`, `"virus"`, `"john"`, `"user"`, `"test"`, and other common defaults. The comparison is case-insensitive.
+
+    **`CheckComputerName()`** — compares the machine hostname against known sandbox hostnames such as `"SANDBOX"`, `"CUCKOO"`, `"VIRUS"`, and generic single-word names that analysis platforms frequently use for their virtual machines.
+  </Accordion>
+  <Accordion title="System state checks">
+    **`CheckUptime()`** — calls `GetTickCount64()` to read system uptime. Automated analysis sandboxes typically start a fresh VM for each sample, resulting in very low uptime (commonly under two minutes). Returns `true` if the uptime is below the expected threshold for a real user session.
+
+    **`CheckDiskSpace()`** — calls `GetDiskFreeSpaceEx()` on the system drive. Sandboxes often run from minimal virtual disks with very little free or total space. Returns `true` if either total disk size or free space is below thresholds inconsistent with a real workstation.
+
+    **`CheckLoadedModules()`** — counts the number of modules in the current process using `EnumProcessModules`. A sandbox environment that has not been configured to mimic a real system typically has far fewer loaded DLLs than a normal Windows installation. Returns `true` if the module count is below the expected minimum.
+  </Accordion>
+  <Accordion title="Behavioral checks">
+    **`CheckMouseMovement()`** — samples the cursor position multiple times over a short interval using `GetCursorPos()`. Automated analysis environments rarely simulate realistic mouse input; if the cursor does not move between samples, the check fires. Returns `true` if no mouse movement is observed.
+
+    **`CheckSleepAcceleration()`** — calls `Sleep()` with a known duration and measures the actual elapsed time using `QueryPerformanceCounter`. Some sandboxes accelerate `Sleep()` calls to speed up analysis of time-delayed malware. Returns `true` if the measured sleep time is significantly shorter than the requested duration.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Usage example
+
+```cpp
+#include "IronLock/ProtectionSDK.h"
+#include <cstdio>
+
+int main() {
+    if (!IronLock::ProtectionInit()) {
+        return 1;
+    }
+
+    if (IronLock::Sandbox::IsRunningInSandbox()) {
+        std::fprintf(stderr, "Sandbox environment detected.\n");
+        // The application is being analyzed — apply your policy here,
+        // or let IsEnvironmentSafe() handle the tiered response.
+        return 1;
+    }
+
+    // Proceed with normal application logic.
+    return 0;
+}
+```
+
+<Tip>
+When using `IsEnvironmentSafe()`, `IsRunningInSandbox()` is called automatically when `"sandbox"` is in `enabledModules`. The evidence entry carries a score of `0.75` and a confidence of `0.80`, reflecting that individual sandbox heuristics may produce false positives on under-resourced machines. The policy engine combines this evidence with results from other modules before deciding on a response.
+</Tip>
+
+<Note>
+`"sandbox"` is one of the three modules enabled by `Core::ProfileConfig::SafeDefaults()` (alongside `"anti_debug"` and `"integrity"`), so this check is active unless you explicitly disable it in a custom profile.
+</Note>

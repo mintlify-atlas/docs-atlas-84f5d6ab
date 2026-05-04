@@ -1,0 +1,282 @@
+---
+title: "Policy Engine: Risk Scoring and Threat Evaluation"
+description: "The policy engine aggregates evidence from all active detection modules, computes a weighted risk score, and assigns a ResponseTier that drives the response system."
+---
+
+The policy engine sits between the detection modules and the response system. After each call to `IsEnvironmentSafe()`, every enabled module contributes an `Evidence` entry containing a suspicion flag, a risk score, and a confidence weight. `PolicyEngine::Evaluate()` combines these entries into a single `PolicyDecision` that specifies the risk score, the response tier, and the mapped threat level the response system should act on.
+
+## Core data types
+
+### Evidence
+
+Each detection module produces one `Evidence` entry, pushed into a vector before `Evaluate()` is called.
+
+```cpp
+// src/core/PolicyEngine.h
+struct Evidence {
+    std::string check;      // module identifier, e.g. "anti_debug.user"
+    bool suspicious;        // true if the module detected a threat
+    double score;           // impact weight when suspicious (0.0–1.0)
+    double confidence;      // reliability of this check (0.0–1.0)
+    std::string reason;     // human-readable explanation for audit logs
+};
+```
+
+### EvaluationContext
+
+`IsEnvironmentSafe()` constructs an `EvaluationContext` before calling `Evaluate()`. The two flags modify tier assignment independently of the raw risk score.
+
+```cpp
+// src/core/PolicyEngine.h
+struct EvaluationContext {
+    bool highValueTarget{false};         // escalates tier when risk exceeds accelerateHostileThreshold
+    bool userFacingCriticalPath{false};  // defers response when risk is below deferThreshold
+};
+```
+
+In `IronLock.cpp`, these flags are derived from module results:
+
+```cpp
+// src/IronLock.cpp
+Core::EvaluationContext ctx{};
+ctx.highValueTarget = integrityUnsafe || kernelDbg;
+ctx.userFacingCriticalPath = !toolsDetected;
+```
+
+`highValueTarget` is `true` when either the integrity check or the kernel debugger check is suspicious — conditions that indicate active tampering. `userFacingCriticalPath` is `true` when no analysis tools are running, meaning a real user is likely on the critical path and an abrupt termination would be user-visible.
+
+### ResponseTier
+
+```cpp
+// src/core/PolicyEngine.h
+enum class ResponseTier {
+    NONE       = 0,  // risk below suspiciousThreshold; environment appears safe
+    MONITOR    = 1,  // low-level anomaly; logged but no response action triggered
+    SUSPICIOUS = 2,  // risk above suspiciousThreshold; response may be deferred
+    HOSTILE    = 3,  // risk above hostileThreshold or accelerated; response is triggered
+};
+```
+
+`IsEnvironmentSafe()` returns `true` only when the tier is `NONE` or `MONITOR`. A tier of `SUSPICIOUS` or `HOSTILE` causes `Response::Trigger()` to be called.
+
+### PolicyDecision
+
+`Evaluate()` returns a `PolicyDecision` that records every intermediate value for the audit log and for the response system.
+
+```cpp
+// src/core/PolicyEngine.h
+struct PolicyDecision {
+    std::string policy;           // name of the active policy preset
+    double riskScore;             // weighted aggregate risk (0.0–1.0)
+    double confidence;            // mean confidence across all evidence entries
+    ResponseTier tier;            // final tier after context adjustments
+    bool deferred;                // true when userFacingCriticalPath caused demotion to MONITOR
+    bool accelerated;             // true when highValueTarget caused promotion to HOSTILE
+    std::vector<Evidence> evidence; // the full evidence vector passed to Evaluate()
+    ThreatLevel mappedThreat;     // threat level forwarded to Response::SelectForThreat()
+};
+```
+
+## Policy presets
+
+`PolicyEngine::Initialize()` loads a named policy at startup. The active policy exposes four thresholds that control tier assignment:
+
+```cpp
+// src/core/PolicyEngine.h
+struct Policy {
+    std::string name;
+    double suspiciousThreshold;       // riskScore >= this → SUSPICIOUS
+    double hostileThreshold;          // riskScore >= this → HOSTILE
+    double accelerateHostileThreshold;// promotes to HOSTILE when highValueTarget is true
+    double deferThreshold;            // demotes to MONITOR when userFacingCriticalPath is true
+};
+```
+
+The engine ships with three presets, selected by the `response_policy` field in your profile:
+
+<AccordionGroup>
+  <Accordion title="balanced (default)">
+    `Policy{"balanced", 0.35, 0.70, 0.55, 0.40}`
+
+    The default preset. Flags suspicious activity when weighted risk reaches 0.35, escalates to hostile at 0.70, and promotes to hostile early (at 0.55) when `highValueTarget` is set. Responses are deferred when risk is below 0.40 and the user-facing critical path flag is active. Appropriate for most production deployments.
+  </Accordion>
+  <Accordion title="strict">
+    `Policy{"strict", 0.20, 0.45, 0.35, 0.25}`
+
+    Halves the detection thresholds compared to `balanced`. Any weighted risk above 0.20 is flagged suspicious; 0.45 is sufficient for hostile escalation. Best used for internal tools or environments where false positives are acceptable and maximum sensitivity is required.
+  </Accordion>
+  <Accordion title="stealth">
+    `Policy{"stealth", 0.45, 0.85, 0.70, 0.65}`
+
+    Raises all thresholds substantially, making the engine tolerant of noisy or ambiguous signals. The engine does not escalate to hostile unless weighted risk exceeds 0.85. Use this preset in environments where the detection surface is high (e.g., sandboxed CI runners) and you want to suppress false positives at the cost of reduced sensitivity.
+  </Accordion>
+</AccordionGroup>
+
+<Note>
+  Only `"balanced"` is referenced by the built-in profile files. `"strict"` and `"stealth"` are available but must be set manually in a custom profile via `response_policy`. The profile parser also accepts `"adaptive"` (used in `release-hardened.yaml`), which currently resolves to `"balanced"` inside `LoadPolicy()`.
+</Note>
+
+## Per-module evidence values
+
+`IsEnvironmentSafe()` constructs the evidence vector with fixed `score` and `confidence` values per module. These values determine each module's contribution to the weighted risk score.
+
+<Tabs>
+  <Tab title="anti_debug.user">
+    ```cpp
+    evidence.push_back({
+        "anti_debug.user",
+        userDbg,
+        0.90,   // score: high impact — user-mode debugger is a strong threat indicator
+        0.95,   // confidence: very reliable check
+        userDbg ? "User-mode debugger indicators present"
+                : "No user-mode debugger evidence"
+    });
+    ```
+  </Tab>
+  <Tab title="anti_debug.kernel">
+    ```cpp
+    evidence.push_back({
+        "anti_debug.kernel",
+        kernelDbg,
+        1.00,   // score: maximum impact — kernel debugger means active reverse engineering
+        0.90,   // confidence: highly reliable kernel check
+        kernelDbg ? "Kernel debugger state detected"
+                  : "Kernel debugger checks are clean"
+    });
+    ```
+  </Tab>
+  <Tab title="anti_vm">
+    ```cpp
+    evidence.push_back({
+        "anti_vm",
+        vmDetected,
+        0.65,   // score: moderate — VMs are sometimes legitimate
+        0.75,   // confidence: some VM checks have false-positive risk
+        vmDetected ? "Virtualized environment fingerprints detected"
+                   : "No virtualization fingerprints"
+    });
+    ```
+  </Tab>
+  <Tab title="sandbox">
+    ```cpp
+    evidence.push_back({
+        "sandbox",
+        sandboxDetected,
+        0.75,   // score: high — sandbox execution strongly suggests automated analysis
+        0.80,   // confidence: reliable artifact-based detection
+        sandboxDetected ? "Sandbox artifacts detected"
+                        : "No sandbox artifacts"
+    });
+    ```
+  </Tab>
+  <Tab title="network">
+    ```cpp
+    evidence.push_back({
+        "network",
+        networkUnsafe,
+        0.50,   // score: medium — VPN or interception is concerning but not conclusive
+        0.70,   // confidence: network checks have higher false-positive rates
+        networkUnsafe ? "Network interception/VPN evidence detected"
+                      : "Network posture appears safe"
+    });
+    ```
+  </Tab>
+  <Tab title="integrity">
+    ```cpp
+    evidence.push_back({
+        "integrity",
+        integrityUnsafe,
+        0.95,   // score: very high — hook or .text modification means active tampering
+        0.95,   // confidence: hash comparison is highly reliable
+        integrityUnsafe ? "Integrity violation or API hooks detected"
+                        : "Code integrity checks passed"
+    });
+    ```
+  </Tab>
+  <Tab title="analysis_tools">
+    ```cpp
+    evidence.push_back({
+        "analysis_tools",
+        toolsDetected,
+        0.80,   // score: high — known analysis tools indicate targeted investigation
+        0.85,   // confidence: process enumeration is reliable
+        toolsDetected ? "Analysis tools running in background"
+                      : "No analysis tools detected"
+    });
+    ```
+  </Tab>
+</Tabs>
+
+## Scoring algorithm
+
+`Evaluate()` computes a confidence-weighted risk score across the full evidence vector:
+
+```cpp
+// src/core/PolicyEngine.cpp
+for (const auto& item : evidence) {
+    const double evidenceWeight = std::clamp(item.confidence, 0.0, 1.0);
+    const double signedScore = item.suspicious ? item.score : 0.0;
+    weightedRisk += signedScore * evidenceWeight;
+    weightedConfidence += item.confidence;
+    weightSum += evidenceWeight;
+    if (item.suspicious && (!topThreat || item.score > topThreat->score))
+        topThreat = &item;
+}
+
+const double riskScore = (weightSum > 0.0)
+    ? (weightedRisk / weightSum)
+    : 1.0; // fail-closed: no evidence → maximum risk
+```
+
+Only suspicious entries contribute to `weightedRisk`. The denominator `weightSum` is the sum of all confidence values, so high-confidence checks have more influence over the final score than low-confidence ones. If the evidence vector is empty, the engine fails closed and returns a risk score of 1.0.
+
+## Threat mapping
+
+After a tier is assigned, `MapThreat()` selects the `ThreatLevel` forwarded to `Response::SelectForThreat()`:
+
+```cpp
+// src/core/PolicyEngine.cpp
+static const std::unordered_map<std::string, ThreatLevel> hostileMap = {
+    {"integrity",          ThreatLevel::HARD_TERMINATE},
+    {"anti_debug.kernel",  ThreatLevel::HARD_TERMINATE},
+    {"analysis_tools",     ThreatLevel::MISDIRECT},
+    {"network",            ThreatLevel::DELAYED_CRASH}
+};
+
+if (tier == ResponseTier::NONE || tier == ResponseTier::MONITOR)
+    return ThreatLevel::SILENT;
+auto it = hostileMap.find(check);
+if (it != hostileMap.end()) return it->second;
+return tier == ResponseTier::HOSTILE
+    ? ThreatLevel::HARD_TERMINATE
+    : ThreatLevel::MISDIRECT;
+```
+
+The `topThreat` pointer (the suspicious entry with the highest score) drives check selection. Integrity violations and kernel debugger detections always map to `HARD_TERMINATE`. Analysis tool detections map to `MISDIRECT`. Network anomalies map to `DELAYED_CRASH`. Any other hostile check falls back to `HARD_TERMINATE`.
+
+## Receiving policy decisions via RegisterTripwire
+
+Register a callback with `RegisterTripwire()` to be notified synchronously whenever a threat is confirmed and a response is triggered. The callback receives the `ResponseTier` integer value.
+
+```cpp
+#include "IronLock/ProtectionSDK.h"
+#include <cstdio>
+
+int main() {
+    IronLock::ProtectionInit();
+
+    IronLock::RegisterTripwire([](int tier) {
+        // tier maps to ResponseTier: 1=MONITOR, 2=SUSPICIOUS, 3=HOSTILE
+        std::fprintf(stderr, "[IronLock] Threat confirmed: tier %d\n", tier);
+        // Perform application-level logging or alerting here.
+        // Do not attempt to call ProtectionInit() or unregister the callback
+        // from inside this handler.
+    });
+
+    while (IronLock::IsEnvironmentSafe()) {
+        // application work
+    }
+}
+```
+
+The callback is stored in a static function pointer (`g_Callback` in `IronLock.cpp`) and is invoked only when the response tier is `SUSPICIOUS` or `HOSTILE` and a response action has been triggered.

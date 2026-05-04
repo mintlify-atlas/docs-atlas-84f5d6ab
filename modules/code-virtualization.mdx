@@ -1,0 +1,112 @@
+---
+title: "Code Virtualization: Stack-Based Bytecode VM in IronLock"
+description: "IronLock's custom stack-based VM converts sensitive C++ logic into private bytecode with per-build randomized opcodes, making it unreadable to standard disassemblers."
+---
+
+IronLock includes a custom stack-based virtual machine that protects sensitive logic by converting it into private bytecode at build time. Unlike x86/x64 native code, the VM's instruction set is unique to each build — opcodes are remapped randomly per compilation, so static disassemblers like IDA Pro and Ghidra cannot interpret the protected code without first reversing the VM itself.
+
+## Architecture
+
+The VM (`IronLock::Modules::VM::VirtualMachine`) is a register-light, stack-based interpreter embedded in the protected binary. Protected code is compiled into encrypted bytecode stored in a custom PE section and decrypted at runtime using a per-build key.
+
+### Canonical instruction set
+
+The VM defines a fixed set of canonical operations (from `VirtualMachine.h`). At build time, the Compiler Engine shuffles how these canonical ops map to actual byte values — this is the polymorphic layer.
+
+| Canonical Op | Purpose |
+|---|---|
+| `NOP` | No operation |
+| `PUSH_IMM64` | Push a 64-bit immediate onto the stack |
+| `POP` | Pop top of stack |
+| `DUP` | Duplicate top of stack |
+| `ADD`, `SUB`, `MUL`, `DIV`, `MOD` | Arithmetic operations |
+| `AND`, `OR`, `XOR`, `SHL`, `SHR` | Bitwise operations |
+| `LOAD`, `STORE` | Read/write VM memory |
+| `CMP_EQ`, `CMP_NE`, `CMP_GT`, `CMP_LT` | Comparison (sets zero flag) |
+| `JMP`, `JZ`, `JNZ` | Unconditional and conditional jumps |
+| `CALL`, `RET` | Subroutine call and return |
+| `OPAQUE_TICK`, `OPAQUE_BRANCH` | Anti-analysis noise operations |
+| `HALT` | Stop execution and return result |
+
+### VM context
+
+Each execution runs in an isolated `VMContext` with:
+- 512-entry stack (`uint64_t`)
+- 4096-entry memory array
+- 512-entry call stack
+- Stack pointer (`sp`), call stack pointer (`csp`), program counter (`pc`)
+- Zero flag (`zf`) for conditional branches
+
+### Encrypted program format
+
+VM bytecode is stored as an `EncryptedProgram` struct:
+
+```cpp
+struct EncryptedProgram {
+    uint32_t magic = 0x564D5052; // "VMPR"
+    uint16_t version = 1;
+    uint16_t flags = 0;
+    uint64_t nonce = 0;
+    std::vector<uint8_t> cipherText;
+};
+```
+
+The nonce is unique per program instance; key material is derived from it combined with the `keySalt` in the `RuntimeProfile`.
+
+## Per-build opcode randomization
+
+The `RuntimeProfile` controls the decode table — a 256-entry lookup that maps encoded bytes in the bytecode stream to canonical operations:
+
+```cpp
+struct RuntimeProfile {
+    std::array<uint8_t, static_cast<size_t>(CanonicalOp::COUNT)> decodeTable{};
+    std::array<uint64_t, 4> keySalt{};
+    std::array<uint8_t, 32> handlerHash{};
+};
+```
+
+During `ProtectionInit()`, IronLock initializes the runtime profile with the decode table and key salt loaded from the active protection profile:
+
+```cpp
+Modules::VM::VirtualMachine::RuntimeProfile vmProfile{};
+for (size_t i = 0; i < vmProfile.decodeTable.size(); ++i)
+    vmProfile.decodeTable[i] = static_cast<uint8_t>(i);
+vmProfile.keySalt = profile.fixedSeeds;
+Modules::VM::VirtualMachine::InitializeRuntime(vmProfile);
+```
+
+In a production protected build, the Compiler Engine generates a randomized decode table so that `0x01` may map to `XOR` in one build and `ADD` in the next.
+
+## VM self-integrity
+
+The VM verifies its own handler table on each execution via `VerifyHandlerTable()`, which checks the `handlerHash` field in the `RuntimeProfile` against a hash of the actual handler function pointers. If the handler table has been tampered with (e.g., by a debugger patching a handler), execution is aborted.
+
+## Using the transpiler to virtualize code
+
+The `iltranspiler` tool converts annotated C++ functions into VM bytecode. Mark functions for virtualization using the `IRONLOCK_VM_FUNC` macro or a `.ilvm` config manifest, then run the transpiler as a build step.
+
+See the [Transpiler tool documentation](/tooling/transpiler) for the full workflow.
+
+<Note>
+The transpiler is currently in early-stage development. Complex C++ constructs (templates, exceptions, virtual dispatch) are not yet fully supported. The roadmap includes full source-to-bytecode support and fully polymorphic per-build opcode generation. See the project TODO for status.
+</Note>
+
+## Function name obfuscation
+
+In protected builds, the `Obfuscation.h` header remaps internal IronLock function names to random identifiers via the Compiler Engine:
+
+```cpp
+#ifdef IRONLOCK_BUILD_PROTECTED
+#define IL_DetectDebugger  random_func_39281
+#define IL_CheckVM         random_func_91823
+#define IL_IsSafe          random_func_44512
+#endif
+```
+
+This ensures that symbol names in the protected binary give no hints to analysts about what each function does.
+
+## Anti-analysis opcodes
+
+`OPAQUE_TICK` and `OPAQUE_BRANCH` are special opcodes that inject execution noise. They perform computations that always resolve to a known result at runtime but confuse emulators and symbolic execution engines attempting to trace VM behavior statically.
+
+The `DispatchNoise` function is called periodically during execution, seeded by the current program counter, to add non-deterministic execution traces that defeat timing-based analysis.

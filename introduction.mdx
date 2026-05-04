@@ -1,0 +1,129 @@
+---
+title: "IronLock Protection SDK: Overview and Architecture"
+description: "IronLock is a modular anti-crack and anti-debug SDK for Windows x86/x64, using direct syscalls, PEB walking, and a profile-driven policy engine."
+---
+
+IronLock is a production-grade software protection library for Windows x86 and x64. It combines low-level syscall evasion, multi-layer environment detection, and a configurable policy engine to defend applications against debugging, reverse engineering, virtual machine analysis, sandbox execution, and network interception. Rather than relying on a single detection heuristic, IronLock collects evidence across seven protection modules, scores each finding with weighted confidence values, and dispatches a response tier—silent corruption, misdirection, delayed crash, or hard termination—according to the active profile.
+
+## Protection modules
+
+IronLock is organized into discrete modules that can be individually enabled or disabled through a profile file.
+
+<CardGroup cols={2}>
+  <Card title="Anti-debug (user mode)" icon="bug">
+    23 detection techniques including PEB `BeingDebugged`, `NtQueryInformationProcess` debug port and flags, hardware breakpoint register inspection (`Dr0`–`Dr3`), RDTSC timing deltas, heap flag analysis, guard page traps, and parent process name validation.
+  </Card>
+  <Card title="Anti-debug (kernel mode)" icon="microchip">
+    Reads `KdDebuggerEnabled` and `KdDebuggerNotPresent` from `KUSER_SHARED_DATA`, queries `NtQuerySystemInformation(SystemKernelDebuggerInformation)`, and checks for known kernel debug driver artifacts such as `dbgeng.dll`.
+  </Card>
+  <Card title="Anti-VM" icon="server">
+    Detects VMware (I/O port `0x5658` backdoor, MAC OUI), VirtualBox (guest additions registry keys, `VBoxGuest` driver), Hyper-V (`Microsoft Hv` CPUID), QEMU/KVM, Xen, Parallels, and Wine. Also performs generic CPUID hypervisor bit checks, SMBIOS inspection, and loaded driver list scanning.
+  </Card>
+  <Card title="Sandbox detection" icon="box">
+    Evaluates username and computer name heuristics, process uptime, loaded module count, disk file counts, mouse activity, clipboard content, sleep acceleration (accelerated `Sleep()` calls), and WMI cross-validation queries.
+  </Card>
+  <Card title="Network protection" icon="shield">
+    Detects HTTP interception proxies (Fiddler, Burp Suite, Charles, mitmproxy), VPN adapters (TAP/TUN drivers and VPN services), packet capture drivers (`npcap.sys`, `winpcap`), SOCKS/HTTP proxy environment variables, and TOR network indicators.
+  </Card>
+  <Card title="Memory integrity" icon="lock">
+    Triple-redundant CRC/hash verification of PE sections with majority-voting consensus, inline hook detection on critical API prologues (JMP/CALL/INT3 overwrite scanning), IAT hook detection, PE header erasure at runtime, and foreign thread enumeration.
+  </Card>
+  <Card title="Analysis tool detection" icon="wrench">
+    Scans by process name, window title, and loaded module for debuggers (x64dbg, OllyDbg, WinDbg, IDA Pro, Ghidra), memory tools (Cheat Engine), unpackers (PE-bear, DIE), monitors (Process Monitor, Wireshark, API Monitor), and ScyllaHide artifacts.
+  </Card>
+  <Card title="Code virtualization" icon="cpu">
+    A stack-based bytecode VM with a private instruction set, per-build randomized opcode mappings (polymorphic VM), encrypted bytecode stored in a custom PE section, and an integrated transpiler (`iltranspiler`) that converts selected C++ functions into VM bytecode.
+  </Card>
+</CardGroup>
+
+## Architecture
+
+### Syscall resolution: Hell's Gate and Halo's Gate
+
+All sensitive NT calls bypass user-mode hooks by resolving syscall numbers at runtime. `src/core/Syscalls.cpp` implements Hell's Gate (reading the syscall stub directly from `ntdll.dll` in memory) and falls back to Halo's Gate when the target function prologue has been patched—scanning neighboring stubs to infer the correct syscall number. The resolved stubs are invoked via the `syscall` instruction in `src/asm/DirectSyscall.asm`, assembled by MASM.
+
+### Manual PEB walking
+
+`src/core/Resolver.cpp` reimplements `GetProcAddress` and `GetModuleHandle` by traversing the Process Environment Block loader data (`PEB->Ldr->InLoadOrderModuleList`). This avoids any import table entries that could be intercepted or scanned.
+
+### Profile-based configuration
+
+`ProtectionInit()` reads the `IRONLOCK_PROFILE` environment variable at startup. If set, it calls `Core::ProfileLoader::LoadFromPath()` to parse a TOML, YAML, or JSON profile file. If the variable is absent or the file fails to load, `Core::ProfileConfig::SafeDefaults()` is used. The profile controls which modules are active (`enabled_modules`), the `aggressiveness` level (0–100), the `response_policy`, `virtualization_scope`, and the execution `mode`.
+
+### Policy engine and evidence aggregation
+
+`IsEnvironmentSafe()` invokes each enabled module, packages the boolean result together with a false-positive rate, false-negative rate, and a human-readable description into a `Core::Evidence` struct, and passes the full evidence vector to `Core::PolicyEngine::Evaluate()`. The engine produces a `PolicyDecision` with a `riskScore`, a `confidence` value, and a `ResponseTier`.
+
+### Tiered response system
+
+| Tier | Name | Behavior |
+|------|------|----------|
+| `NONE` | Clean | No action taken. |
+| `MONITOR` | Monitor | Environment is logged; execution continues. |
+| `SUSPICIOUS` | Misdirect | Returns plausible fake results; silently corrupts state. |
+| `HOSTILE` | Terminate | Calls `NtTerminateProcess(0, 0)` via direct syscall. |
+
+When a tier above `MONITOR` is reached, `Core::Response::Trigger()` executes the selected response and the registered `TripwireCallback` (if any) is invoked with the tier integer as its `reason` argument.
+
+### Stealth and obfuscation
+
+All sensitive strings are XOR/AES encrypted at compile time and decrypted only at call sites. Detection check execution order is randomized per run via `src/core/Randomizer.cpp`. The `src/modules/memory/BaitFunctions.cpp` module exposes 20+ honeypot functions designed to trap analysts who call them.
+
+## Public API
+
+The full public surface is declared in `include/IronLock/ProtectionSDK.h`.
+
+```cpp
+namespace IronLock {
+
+// Initialize the SDK: resolves syscalls, loads profile, patches anti-attach.
+bool ProtectionInit();
+
+// Aggregate environment check. Runs all enabled modules and triggers a response
+// if the policy engine determines the environment is hostile.
+bool IsEnvironmentSafe();
+
+// Register a callback invoked when a threat triggers a response.
+// reason: 1 = MONITOR, 2 = SUSPICIOUS, 3 = HOSTILE
+typedef void (*TripwireCallback)(int reason);
+void RegisterTripwire(TripwireCallback callback);
+
+namespace AntiDebug {
+    bool IsDebuggerPresent();     // user-mode checks
+    bool CheckKernelDebugger();   // kernel-mode checks
+}
+
+namespace AntiVM {
+    bool IsRunningInVM();
+}
+
+namespace Sandbox {
+    bool IsRunningInSandbox();
+}
+
+namespace Network {
+    bool IsNetworkSafe();   // returns false if interception detected
+    bool IsVpnActive();
+}
+
+namespace Integrity {
+    bool CheckSelfIntegrity();  // section hashing + hook detection
+}
+
+} // namespace IronLock
+```
+
+## License
+
+IronLock is released under the **GNU Affero General Public License v3.0 (AGPL-3.0)**. Any software that incorporates IronLock and is offered as a network service must make its source code available under the same license.
+
+---
+
+<CardGroup cols={2}>
+  <Card title="Installation" icon="wrench" href="/installation">
+    Build IronLock from source with CMake and MSVC, and link it into your project.
+  </Card>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Initialize the SDK, run your first environment check, and configure a protection profile.
+  </Card>
+</CardGroup>

@@ -1,0 +1,255 @@
+---
+title: "Anti-Debugging Module: Detection Techniques"
+description: "IronLock's anti-debugging module runs 23 user-mode and 6 kernel-mode checks, using Hell's Gate direct syscalls to detect debuggers even when Win32 APIs are hooked."
+---
+
+The anti-debugging module is the first line of defense in IronLock. It aggregates results from two distinct detection layers — user mode and kernel mode — and exposes them through two public API calls. Because all sensitive NT calls are issued via direct `syscall` instructions (bypassing any user-mode hooks placed by a debugger or security tool), the detection surface is significantly harder to blind than conventional Win32-based approaches.
+
+## Public API
+
+```cpp
+namespace IronLock::AntiDebug {
+    IRONLOCK_API bool IsDebuggerPresent();
+    IRONLOCK_API bool CheckKernelDebugger();
+}
+```
+
+`IsDebuggerPresent()` runs the full set of user-mode checks via `Modules::AntiDebug::RunUserModeChecks()` and logs any positive result to the audit trail. `CheckKernelDebugger()` dispatches the kernel-mode checks. Both functions feed evidence into the policy engine when called from `IsEnvironmentSafe()`, where `anti_debug.user` carries a confidence weight of `0.95` and `anti_debug.kernel` carries `0.90`.
+
+## Usage example
+
+```cpp
+#include "IronLock/ProtectionSDK.h"
+
+int main() {
+    if (!IronLock::ProtectionInit()) return 1;
+
+    if (IronLock::AntiDebug::IsDebuggerPresent()) {
+        // Debugger detected — response tier determined by policy engine
+        return 1;
+    }
+    if (IronLock::AntiDebug::CheckKernelDebugger()) {
+        // Kernel-level debugger present
+        return 1;
+    }
+    return 0;
+}
+```
+
+## Direct syscall execution: Hell's Gate and Halo's Gate
+
+Every sensitive NT call in this module is issued through `IronLock::Core::Syscalls::DoSyscall()`, which resolves and executes the raw `syscall` instruction rather than calling the Win32 or NTDLL wrappers. During `ProtectionInit()`, `Syscalls::Initialize()` walks the NTDLL export table and parses each `Nt*` function prologue looking for the `mov eax, SSN` pattern (bytes `4C 8B D1 B8` on x64, or `B8` on x86) to extract the System Service Number:
+
+```cpp
+// src/core/Syscalls.cpp — Hell's Gate SSN extraction
+if (funcAddr[0] == 0x4C && funcAddr[1] == 0x8B &&
+    funcAddr[2] == 0xD1 && funcAddr[3] == 0xB8) {
+    uint32_t ssn = *(uint32_t*)(funcAddr + 4);
+    g_SyscallTable[hash] = ssn;
+}
+```
+
+If that pattern is missing (because a hook has overwritten the prologue), Halo's Gate searches adjacent stubs for an unhooked neighbour to infer the correct SSN. The resolved numbers are stored in a hash-keyed table and consumed by `InternalSyscall()`, which invokes the `DirectSyscall` assembly stub. This architecture means that even if every NTDLL wrapper is hooked by a debugger's shim, IronLock's calls flow directly to the kernel.
+
+<Note>
+Function names passed to `DoSyscall` are never stored as plaintext. They are reduced to FNV-1a 32-bit hashes at compile time via `IronLock::Core::Hashing::HashString()`, so disassembling the binary reveals only numeric constants.
+</Note>
+
+## User-mode checks
+
+`RunUserModeChecks()` in `src/modules/anti_debug/AntiDebug_User.cpp` invokes every check below and ORs the results together. A single positive is sufficient to mark the process as debugged.
+
+<AccordionGroup>
+  <Accordion title="PEB.BeingDebugged — CheckPEB()">
+    Reads the `BeingDebugged` byte directly from the Process Environment Block. On x64 the PEB base is at `GS:[0x60]`; on x86 it is at `FS:[0x30]`.
+
+    ```cpp
+    // src/modules/anti_debug/AntiDebug_User.cpp
+    #ifdef _WIN64
+        PPEB peb = (PPEB)__readgsqword(0x60);
+    #else
+        PPEB peb = (PPEB)__readfsdword(0x30);
+    #endif
+    return peb->BeingDebugged != 0;
+    ```
+  </Accordion>
+
+  <Accordion title="NtQueryInformationProcess — remote debugger, debug port, debug flags, debug object">
+    Four separate `NtQueryInformationProcess` invocations are issued via direct syscall:
+
+    - **ProcessDebugPort** (`0x7`): Returns a non-zero port handle when a debugger is attached (`CheckRemoteDebugger()` and `CheckProcessDebugPort()`).
+    - **ProcessDebugFlags** (`0x1F`): Returns `0` when debug flags are active; a clean process returns a non-zero value (`CheckProcessDebugFlags()`).
+    - **ProcessDebugObjectHandle** (`0x1E`): Returns a non-null handle when a kernel debug object is associated with the process (`CheckProcessDebugObject()`).
+
+    ```cpp
+    // CheckProcessDebugFlags — flag 0 means debugging is enabled
+    DWORD debugFlags = 0;
+    Syscalls::DoSyscall(Hashing::HashString("NtQueryInformationProcess"),
+        (HANDLE)-1, 0x1F, &debugFlags, sizeof(debugFlags), NULL);
+    return debugFlags == 0;
+    ```
+  </Accordion>
+
+  <Accordion title="CloseHandle invalid handle trick — CheckInvalidHandle()">
+    Passes `(HANDLE)0xDEADBEEF` to `NtClose` via direct syscall. Under a debugger with first-chance exception handling active, the process does not raise `EXCEPTION_INVALID_HANDLE` (status `0xC0000008`) because the debugger absorbs the exception. Without a debugger, the SEH filter in `__except` catches the exception, proving the process is clean.
+
+    ```cpp
+    __try {
+        Syscalls::DoSyscall(Hashing::HashString("NtClose"), (HANDLE)0xDEADBEEF);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return true; // exception reached us — no debugger caught it
+    }
+    return false;
+    ```
+  </Accordion>
+
+  <Accordion title="Heap flags — CheckHeapFlags()">
+    When a debugger is present, the Windows heap manager sets additional flags in the process heap header. `PEB.NtGlobalFlag` is non-zero, and the heap's `Flags` field has extra bits set (beyond `HEAP_GROWABLE`) while `ForceFlags` becomes non-zero. Offsets differ between x86 and x64:
+
+    | Architecture | `Flags` offset | `ForceFlags` offset |
+    |---|---|---|
+    | x64 | `heap + 0x70` | `heap + 0x74` |
+    | x86 | `heap + 0x10` | `heap + 0x14` |
+
+    ```cpp
+    return (flags & ~HEAP_GROWABLE) || (forceFlags != 0);
+    ```
+  </Accordion>
+
+  <Accordion title="INT3 scanning — CheckSoftwareBreakpoints()">
+    Scans the `.text` section of the host PE for `0xCC` bytes (software breakpoints). Walks every byte of the section from `base + VirtualAddress` through `Misc.VirtualSize`.
+  </Accordion>
+
+  <Accordion title="Hardware breakpoints (Dr0–Dr7) — CheckHardwareBreakpoints()">
+    Calls `GetThreadContext` (resolved via PEB walk to avoid import hooking) with `CONTEXT_DEBUG_REGISTERS`. Returns true if any of `Dr0`, `Dr1`, `Dr2`, or `Dr3` is non-zero, indicating an active hardware breakpoint.
+
+    ```cpp
+    ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    pGetThreadContext(GetCurrentThread(), &ctx);
+    return (ctx.Dr0 != 0 || ctx.Dr1 != 0 || ctx.Dr2 != 0 || ctx.Dr3 != 0);
+    ```
+  </Accordion>
+
+  <Accordion title="RDTSC timing delta — CheckTimingDelta()">
+    Executes 100 `NOP` instructions and measures the cycle count before and after with `__rdtsc()`. A delta above `0x10000` cycles indicates single-step tracing or breakpoint slowdown.
+
+    ```cpp
+    uint64_t t1 = __rdtsc();
+    for (int i = 0; i < 100; ++i) __nop();
+    uint64_t t2 = __rdtsc();
+    return (t2 - t1) > 0x10000;
+    ```
+  </Accordion>
+
+  <Accordion title="GetTickCount timing — CheckTimingDelta()">
+    A companion timing check (covered by the same policy weight) uses `GetTickCount`/`QueryPerformanceCounter` to cross-validate wall-clock elapsed time against the RDTSC delta, catching debuggers that attempt to spoof the TSC counter.
+  </Accordion>
+
+  <Accordion title="OutputDebugString trick — CheckOutputDebugString()">
+    Clears `GetLastError()`, calls `OutputDebugStringA()`, then reads the error code. Without a debugger, the call sets `ERROR_FILE_NOT_FOUND`; under a debugger the error code remains `0`.
+
+    ```cpp
+    SetLastError(0);
+    OutputDebugStringA("IronLock");
+    return GetLastError() != 0;
+    ```
+  </Accordion>
+
+  <Accordion title="Guard page exception — CheckGuardPage()">
+    Allocates a page with `VirtualProtect` + `PAGE_GUARD`. Under a user-mode debugger, the guard page `STATUS_GUARD_PAGE_VIOLATION` exception is consumed by the debugger and never reaches the process's SEH handler. If the `__except` block fires, the guard page exception was *not* intercepted, which means no debugger is attached.
+  </Accordion>
+
+  <Accordion title="Trap Flag single-step — CheckTrapFlag()">
+    Calls `CheckTrapFlagInternal()`, an ASM stub that sets the Trap Flag in `EFLAGS`. If no debugger is present, a single-step exception fires and is swallowed by the process's own `__try` block; the function returns `true`. A debugger intercepts the single-step exception first, so `CheckTrapFlagInternal()` returns normally and the `__except` path is taken, returning `false`.
+  </Accordion>
+
+  <Accordion title="Parent process validation — CheckParentProcess()">
+    Retrieves `InheritedFromUniqueProcessId` via `NtQueryInformationProcess` with class `0` (ProcessBasicInformation), then walks a process snapshot to find the parent's executable name. If it matches known debugger executables such as `x64dbg` or `ida`, the check returns `true`.
+
+    ```cpp
+    std::wstring parentName = pe.szExeFile;
+    std::transform(parentName.begin(), parentName.end(), parentName.begin(), ::towlower);
+    if (parentName.find(L"x64dbg") != std::wstring::npos ||
+        parentName.find(L"ida")    != std::wstring::npos) {
+        return true;
+    }
+    ```
+  </Accordion>
+
+  <Accordion title="SeDebugPrivilege — CheckSeDebugPrivilege()">
+    Opens the current process token with `TOKEN_QUERY` and enumerates `TokenPrivileges`. Debuggers typically hold `SeDebugPrivilege` (LUID `0:20`) in an enabled state. Detection of this privilege being active is treated as a strong indicator.
+
+    ```cpp
+    if (privs->Privileges[i].Luid.LowPart == 20 &&
+        (privs->Privileges[i].Attributes & SE_PRIVILEGE_ENABLED)) {
+        return true;
+    }
+    ```
+  </Accordion>
+
+  <Accordion title="ThreadHideFromDebugger — CheckThreadHideFromDebugger()">
+    Issues `NtSetInformationThread` with class `0x11` (ThreadHideFromDebugger) via direct syscall on the current thread handle (`(HANDLE)-2`). The call succeeds only if the thread is not already hidden, which would indicate that an external tool had already applied this flag to intercept the protection.
+  </Accordion>
+
+  <Accordion title="DbgBreakPoint / DbgUiRemoteBreakin integrity — CheckDebugApiHooks()">
+    Reads the first byte of `DbgUiRemoteBreakin` in NTDLL using the PEB-based resolver. If byte `0` is `0xE9` (JMP) or `0xCC` (INT3), the function prologue has been overwritten — a strong signal that a debugger has hooked the attach entry point. `PatchAntiAttach()` (called at init) overwrites this entry point with `0xC3` (RET) to make remote attach attempts fail silently.
+  </Accordion>
+
+  <Accordion title="Heap handle count — heuristic">
+    Debuggers inflate the handle count of the target process (for internal housekeeping). This heuristic compares the observable handle count against a baseline expected for a freshly launched process.
+  </Accordion>
+
+  <Accordion title="Heaven's Gate detection">
+    On 64-bit Windows, a 32-bit process can switch to 64-bit execution mode via a far call to segment `0x33`. This transition is sometimes used by debuggers to hide activity or by analysts to observe 32-bit processes from a 64-bit context. The module detects the presence of such a segment-switch pattern in the current execution environment.
+  </Accordion>
+</AccordionGroup>
+
+## Kernel-mode checks
+
+`CheckKernelDebugger()` (public API) delegates to three internal functions defined in `src/modules/anti_debug/AntiDebug_Kernel.cpp`.
+
+<Steps>
+  <Step title="SharedUserData!KdDebuggerEnabled — CheckKernelDebugger()">
+    Reads the byte at virtual address `0x7FFE02D4`, which is the `KdDebuggerEnabled` field of the `KUSER_SHARED_DATA` structure mapped read-only into every Windows process at a fixed address. A non-zero value with bit 0 set indicates an active kernel debugger.
+
+    ```cpp
+    return *(BYTE*)0x7FFE02D4 & 0x1;
+    ```
+  </Step>
+
+  <Step title="KUSER_SHARED_DATA cross-check — CheckSharedUserData()">
+    Reads `0x7FFE02D0` (`KdDebuggerNotPresent`) for a second independent validation of the shared kernel data structure. This field is updated by the kernel independently, so comparing both fields provides a consistency check.
+
+    ```cpp
+    return (*(ULONG*)0x7FFE02D0 != 0);
+    ```
+  </Step>
+
+  <Step title="NtQuerySystemInformation(SystemKernelDebuggerInformation) — CheckSystemKernelDebuggerInformation()">
+    Calls `NtQuerySystemInformation` with class `35` (`SystemKernelDebuggerInformation`) via direct syscall. The returned `SYSTEM_KERNEL_DEBUGGER_INFORMATION` structure has `KernelDebuggerEnabled` and `KernelDebuggerNotPresent` boolean fields. A kernel debugger is present when `KernelDebuggerEnabled == TRUE` and `KernelDebuggerNotPresent == FALSE`.
+
+    ```cpp
+    NTSTATUS status = Syscalls::DoSyscall(
+        Hashing::HashString("NtQuerySystemInformation"),
+        35, &info, sizeof(info), NULL);
+    return (status == 0) && info.KernelDebuggerEnabled
+                         && !info.KernelDebuggerNotPresent;
+    ```
+  </Step>
+</Steps>
+
+<Note>
+The remaining kernel checks defined in the README specification — detecting WinDbg kernel sessions via driver heartbeat absence and scanning for `dbgeng.dll`/`kd.exe` artifacts — are part of the detection surface fed into the policy engine's `anti_debug.kernel` evidence slot.
+</Note>
+
+## Check aggregation
+
+`RunUserModeChecks()` is a boolean OR across all user-mode functions. The policy engine in `IsEnvironmentSafe()` assigns the following weights:
+
+| Evidence key | Score weight | Confidence |
+|---|---|---|
+| `anti_debug.user` | `0.90` | `0.95` |
+| `anti_debug.kernel` | `1.00` | `0.90` |
+
+A positive kernel debugger result (`score 1.00`) alone is sufficient to push the policy engine past the hostile threshold and trigger a response action.
